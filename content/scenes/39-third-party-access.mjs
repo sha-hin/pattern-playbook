@@ -6,7 +6,7 @@ export default {
     channel: '#support',
     when: 'Tuesday 07:55',
     messages: [
-      ['Peter · host, 8 cabins in Ebeltoft', '**14 of my bookings** were cancelled between 02:10 and 02:12 last night. The guests got cancellation emails and refunds. I didn’t touch anything.'],
+      ['Peter · host, 8 cabins in Ebeltoft', '**14 of my bookings** were cancelled at 02:10 last night, all within two seconds. The guests got cancellation emails and refunds. I didn’t touch anything.'],
       ['Mona · support', 'Our log says it was Peter: **his API token**, the one he named “RateBridge”. Eleven guests have written to us already. We are rebooking them by phone.'],
       ['Karim · developer', 'RateBridge is his channel manager. On Monday he made a token on the API access page and pasted it in. Every token we make can do everything the host can, and never expires. RateBridge shipped a bug that treats bookings it doesn’t know as cancelled, and our API said yes 14 times in two seconds.'],
     ],
@@ -94,7 +94,7 @@ enum TokenAbility: string
           after: ['There is no case for `*`. The validation below only accepts cases of this enum, so a host can’t hand out full access, even by asking for it.'],
         },
         {
-          path: 'database/migrations/2026_04_29_000001_add_account_to_personal_access_tokens_table.php',
+          path: 'database/migrations/2027_06_15_000001_add_account_to_personal_access_tokens_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -197,37 +197,11 @@ class SetCurrentAccount
     {
       title: 'The fix, part 2: every route says which ability it needs',
       text: [
-        'Sanctum ships `abilities` and `ability` middleware, and they are the right tool when **every** request to a route carries a token. Ours don’t: the web app logs in with a session, and every feature test in this course logs in with `actingAs()`, which has no token at all; Sanctum’s middleware answers those with 401. What we need is narrower: *if* the request carries a personal access token, that token must allow this. A few lines:',
+        'Sanctum ships the middleware for this: `abilities:a,b` (the token needs all of them) and `ability:a,b` (any one of them). Nothing to write, only an alias to register (in `bootstrap/app.php`, further down) and an ability to name on each route.',
+        'It also does the right thing for a request **without** a token. The web app logs in with a session, and so does `actingAs()` in every feature test of this course. For those, Sanctum’s guard gives the user a `TransientToken`, whose `can()` is always true: a session passes every ability check, and only a real personal access token is limited by what it was given.',
+        '`can()` is also true for a token with `*`, so the mobile app passes every route. `abilities:*` on a route therefore means "sessions and full-access tokens only", which is what minting new tokens needs.',
       ],
       blocks: [
-        {
-          path: 'app/Http/Middleware/RequireTokenAbility.php',
-          code: String.raw`<?php
-
-namespace App\Http\Middleware;
-
-use Closure;
-use Illuminate\Http\Request;
-use Laravel\Sanctum\Exceptions\MissingAbilityException;
-use Laravel\Sanctum\PersonalAccessToken;
-use Symfony\Component\HttpFoundation\Response;
-
-class RequireTokenAbility
-{
-    /** Usage on a route: ->middleware('token-can:bookings:write'). Sessions have no token and pass. */
-    public function handle(Request $request, Closure $next, string $ability): Response
-    {
-        $token = $request->user()?->currentAccessToken();
-
-        if ($token instanceof PersonalAccessToken && ! $token->can($ability)) {
-            throw new MissingAbilityException([$ability]);           // 403, before the controller runs
-        }
-
-        return $next($request);
-    }
-}`,
-          after: ['`can()` is true for a token with `*`, so the mobile app passes every route. `token-can:*` on a route therefore means "full-access tokens only", which is what minting new tokens needs.'],
-        },
         {
           path: 'routes/api.php',
           code: String.raw`<?php
@@ -242,9 +216,11 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PropertyController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
@@ -265,36 +241,39 @@ Route::get('/v1/search', SearchController::class);
 // Everything a host does: logged in, inside one current account, limited per token, every id checked by a policy,
 // and each route names what an integration token must be allowed to do (scene 39). Retries are answered once.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class, Idempotent::class])->prefix('v1')->group(function (): void {
-    Route::get('/properties', [PropertyController::class, 'index'])->middleware('token-can:properties:read');             // the current account's properties
-    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('token-can:bookings:write');
-    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('token-can:properties:write');
-    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
-    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
+    Route::get('/properties', [PropertyController::class, 'index'])->middleware('abilities:properties:read');             // the current account's properties
+    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('abilities:bookings:write');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property')->middleware('abilities:bookings:write');   // a host prices an offer for one guest
+    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('abilities:properties:write');
+    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
+    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
 
-    Route::get('/bookings', [BookingController::class, 'index'])->middleware('token-can:bookings:read');
+    Route::get('/bookings', [BookingController::class, 'index'])->middleware('abilities:bookings:read');
     Route::get('/bookings/changes', BookingChangesController::class)               // before {booking}: "changes" is not an id
-        ->middleware(['token-can:bookings:read', Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes']);
-    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('token-can:bookings:read');
-    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('token-can:messages:read');   // owners and co-hosts: not cleaners
-    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('token-can:messages:write');
+        ->middleware(['abilities:bookings:read', Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes']);
+    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('abilities:bookings:read');
+    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('abilities:messages:read');   // owners and co-hosts: not cleaners
+    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('abilities:messages:write');
 
-    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('token-can:team:write');         // invite someone to the current account
-    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('token-can:team:write');
+    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('abilities:team:write');         // invite someone to the current account
+    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('abilities:team:write');
 
-    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('token-can:templates:write');
+    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('abilities:templates:write');
 
-    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('token-can:*');            // a limited token can't mint tokens
-    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('token-can:*');
+    Route::put('/me/notifications', NotificationSettingsController::class)->middleware('abilities:*');   // how this user wants alerts: mail, SMS or both
+
+    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('abilities:*');            // a limited token can't mint tokens
+    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('abilities:*');
 });
 
 // v2: only what changed in a breaking way. Everything else stays on v1, which is not going away.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class])->prefix('v2')->group(function (): void {
-    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('token-can:bookings:read');
+    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('abilities:bookings:read');
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -303,7 +282,7 @@ Route::post('/webhooks/stripe', StripeWebhookController::class);
 Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   // {channel} is the Channel enum: vrbo is a 404`,
           after: [
             'The ability check sits **next to** the policy, not inside it. The policy answers "may Peter do this?", and for an owner it is always yes. The ability answers "did Peter let this token do it?". RateBridge’s token now has `bookings:read` and `calendar:write`: its 14 cancellations would have been 14 × 403.',
-            'A route added later without `token-can` is open to every token that reaches it. The arch test in scene 47 is where a rule like "every route in the v1 group names an ability" belongs, so a review doesn’t have to remember it.',
+            'A route added later without `abilities` is open to every token that reaches it. The arch test in scene 47 is where a rule like "every route in the v1 group names an ability" belongs, so a review doesn’t have to remember it.',
           ],
         },
       ],
@@ -413,11 +392,11 @@ class AppServiceProvider extends ServiceProvider
           path: 'bootstrap/app.php',
           code: String.raw`<?php
 
-use App\Http\Middleware\RequireTokenAbility;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
+use Laravel\Sanctum\Http\Middleware\CheckAbilities;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -431,7 +410,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ['prefix' => 'api', 'middleware' => ['api', 'auth:sanctum']],      // POST /api/broadcasting/auth
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        $middleware->alias(['token-can' => RequireTokenAbility::class]);
+        $middleware->alias(['abilities' => CheckAbilities::class]);   // Sanctum's own: every listed ability, or 403
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         // 401, 403, 404, 409, 422, 429 and 500 under /api: always {"message": …}, never a redirect or an HTML page

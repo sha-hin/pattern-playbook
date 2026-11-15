@@ -33,7 +33,7 @@ php artisan reverb:start            # the WebSocket server; in production it run
 REVERB_APP_ID=nordic-stays
 REVERB_APP_KEY=hn3k9w2x7q5m1p8r
 REVERB_APP_SECRET=generated-by-install-broadcasting
-REVERB_HOST=ws.nordicstays.com
+REVERB_HOST=ws.nordicstays.dk
 REVERB_PORT=443
 REVERB_SCHEME=https
 
@@ -450,6 +450,9 @@ window.Echo.connector.pusher.connection.bind('connected', () => {
         <testsuite name="Feature">
             <directory>tests/Feature</directory>
         </testsuite>
+        <testsuite name="Concurrency">
+            <directory>tests/Concurrency</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>
@@ -465,6 +468,8 @@ window.Echo.connector.pusher.connection.bind('connected', () => {
         <env name="SESSION_DRIVER" value="array"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="BCRYPT_ROUNDS" value="4"/>
+        <env name="STRIPE_SECRET" value="sk_test_fake"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="whsec_test"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
     </php>
 </phpunit>`,

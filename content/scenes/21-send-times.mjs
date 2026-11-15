@@ -19,7 +19,7 @@ export default {
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_07_000001_create_messaging_tables.php',
+          path: 'database/migrations/2025_04_09_000001_create_messaging_tables.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -424,6 +424,75 @@ final class BookingConfirmation
     }
 }`,
         },
+        {
+          text: ['A booking also arrives through a second door: the channel import (scene 15). Without this line an Airbnb guest would never get an arrival message, and nobody would notice until one asked for the address. `insertOrIgnore()` and the unique key make it safe to call again when the channel sends an update:'],
+          path: 'app/Channels/ImportChannelReservation.php',
+          code: String.raw`<?php
+
+namespace App\Channels;
+
+use App\Enums\BookingStatus;
+use App\Messaging\ScheduleGuestMessages;
+use App\Models\Booking;
+use App\Models\ChannelListing;
+use App\Models\Property;
+use Illuminate\Support\Facades\DB;
+
+final class ImportChannelReservation
+{
+    public function __construct(
+        private CalendarSync $calendar,
+        private ScheduleGuestMessages $scheduleMessages,
+    ) {
+    }
+
+    /** @return bool true when the reservation was applied, false when it was older than what we have */
+    public function handle(ChannelReservation $reservation): bool
+    {
+        $listing = ChannelListing::query()
+            ->where('channel', $reservation->channel)
+            ->where('external_listing_id', $reservation->externalListingId)
+            ->firstOrFail();
+
+        return DB::transaction(function () use ($reservation, $listing): bool {
+            Property::whereKey($listing->property_id)->lockForUpdate()->firstOrFail();   // one change per property at a time
+
+            $booking = Booking::query()
+                ->where('channel', $reservation->channel)
+                ->where('external_id', $reservation->externalId)
+                ->lockForUpdate()
+                ->first() ?? new Booking();
+
+            if ($booking->exists && $booking->external_version >= $reservation->version) {
+                return false;                                      // older or the same: already applied something newer
+            }
+
+            $booking->forceFill([
+                'property_id' => $listing->property_id,
+                'channel' => $reservation->channel,
+                'external_id' => $reservation->externalId,
+                'external_version' => $reservation->version,
+                'status' => $reservation->status,                  // the channel decides; our own State rules (scene 9) guard our actions
+                'guest_name' => $reservation->guestName,
+                'guest_email' => $reservation->guestEmail,
+                'guests' => $reservation->guests,
+                'stay' => $reservation->stay,
+                'total' => $reservation->total,
+                'confirmed_at' => $booking->confirmed_at ?? now(),
+                'cancelled_at' => $reservation->status === BookingStatus::Cancelled ? ($booking->cancelled_at ?? now()) : null,
+            ])->save();
+
+            $this->calendar->bookingChanged($booking);                  // clashes are found here, and the channels told
+
+            if ($booking->status === BookingStatus::Confirmed) {
+                $this->scheduleMessages->handle($booking);             // the same messages as a booking made on our site
+            }
+
+            return true;
+        });
+    }
+}`,
+        },
       ],
     },
     {
@@ -600,7 +669,7 @@ The Nordic Stays team
     ],
   },
   tests: {
-    summary: 'Send times in two timezones across daylight saving, and only due messages queued',
+    summary: 'Send times in two timezones across daylight saving, only due messages queued, and channel bookings scheduled too',
     blocks: [
       {
         path: 'tests/Feature/SendTimeTest.php',
@@ -650,6 +719,33 @@ it('queues the due messages and nothing else', function () {
 
     Queue::assertPushedTimes(SendScheduledMessage::class, 1);
     Queue::assertPushed(SendScheduledMessage::class, fn (SendScheduledMessage $job): bool => $job->message->is($due));
+});`,
+      },
+      {
+        path: 'tests/Feature/ChannelBookingMessagesTest.php',
+        code: String.raw`<?php
+
+use App\Channels\BookingCom\BookingComReservationMapper;
+use App\Channels\ImportChannelReservation;
+use App\Enums\Channel;
+use App\Enums\MessageTrigger;
+use App\Models\Booking;
+use App\Models\ChannelListing;
+use App\Models\MessageTemplate;
+use App\Models\Property;
+use App\Models\ScheduledMessage;
+
+it('schedules the guest messages for a booking that arrives from a channel', function () {
+    $property = Property::factory()->create();
+    ChannelListing::forceCreate(['property_id' => $property->id, 'channel' => Channel::BookingCom, 'external_listing_id' => '1290031']);
+    MessageTemplate::forceCreate([
+        'account_id' => $property->account_id, 'name' => 'Arrival', 'trigger' => MessageTrigger::BeforeCheckIn,
+        'days_offset' => -1, 'send_time' => '15:00', 'subject' => 'Tomorrow', 'body' => 'See you tomorrow',
+    ]);
+
+    app(ImportChannelReservation::class)->handle((new BookingComReservationMapper())->reservation(fixture('booking_com/reservation-new.json')));
+
+    expect(ScheduledMessage::where('booking_id', Booking::sole()->id)->count())->toBe(1);   // red without the call in the import
 });`,
       },
     ],

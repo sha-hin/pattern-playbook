@@ -52,7 +52,7 @@ class PaymentReturnController extends Controller
         {
           title: 'The inbox table',
           text: ['`unique(provider, event_id)` is what makes a duplicate delivery harmless: Stripe can send the same event twice, and the second insert is refused.'],
-          path: 'database/migrations/2026_02_03_000001_create_webhook_events_table.php',
+          path: 'database/migrations/2024_06_04_000001_create_webhook_events_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -174,6 +174,7 @@ class StripeWebhookController extends Controller
 
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -183,6 +184,10 @@ use Illuminate\Support\Facades\Route;
 Route::get('/v1/properties/{property}/quote', QuoteController::class);   // public: guests aren't logged in
 
 Route::post('/v1/properties/{property}/bookings', [BookingController::class, 'store'])
+    ->middleware('auth:sanctum')
+    ->can('createBooking', 'property');
+
+Route::post('/v1/properties/{property}/offers', CustomOfferController::class)   // a host prices an offer for one guest
     ->middleware('auth:sanctum')
     ->can('createBooking', 'property');
 

@@ -8,7 +8,7 @@ export default {
     messages: [
       ['Monitoring', '**POST /bookings p50 = 30 s** · 502s from the load balancer · DB connections 1,400 / 1,500'],
       ['Karim · developer', 'The 14:00 deploy ran one migration: add a nullable `cancel_reason` column to `bookings`. `SHOW PROCESSLIST` has **1,400 queries** in “Waiting for table metadata lock”. The ALTER is one of them.'],
-      ['Sara · tech lead', 'The oldest query on `bookings` started at **13:41**: Lina’s revenue report from Metabase, on the primary. I’m killing it.'],
+      ['Sara · tech lead', 'The oldest query on `bookings` started at **13:56**: Lina’s revenue report from Metabase, on the primary. I’m killing it.'],
       ['Karim · developer', '14:19: report killed. The ALTER finished in 0.04 s, and the 1,400 queries ran right after.'],
     ],
   },
@@ -17,7 +17,7 @@ export default {
       title: 'The broken code',
       blocks: [
         {
-          path: 'database/migrations/2026_05_12_000001_add_cancel_reason_to_bookings_table.php',
+          path: 'database/migrations/2027_07_06_000001_add_cancel_reason_to_bookings_table.php',
           broken: true,
           code: String.raw`<?php
 
@@ -42,7 +42,7 @@ return new class extends Migration
           title: 'What happened: a queue behind the ALTER',
           table: [
             ['Time', 'What', 'The metadata lock on `bookings`'],
-            ['13:41', 'Metabase starts a 25-minute report reading `bookings`', 'shared, held until the query ends'],
+            ['13:56', 'Metabase starts a 25-minute report reading `bookings`', 'shared, held until the query ends'],
             ['14:00', 'The migration’s `ALTER TABLE bookings`', '**waits** for an exclusive lock: the report still has its shared one'],
             ['14:00–14:19', 'Every new query on `bookings`: searches, bookings, webhooks', '**waits behind the ALTER**, which is first in line'],
             ['14:19', 'The report is killed', 'the ALTER runs (0.04 s), then everyone else'],
@@ -58,15 +58,17 @@ return new class extends Migration
       title: 'The fix, part 1: a migration on a live table gives up fast',
       text: [
         'Waiting five seconds and failing is far better than waiting twenty minutes and blocking everything. If the lock isn’t free in time, the migration fails, the deploy stops before the new code goes live (scene 45), and it is run again a few minutes later.',
-        'The other half: say **how** the change must be made. `ALGORITHM=INSTANT` tells MySQL to change only the definition, and to **refuse** if it can’t, instead of quietly copying a 2-million-row table while blocking writes. Laravel’s schema builder can’t express it, so the statement is written in SQL:',
+        'The other half: say **how** the change must be made. `ALGORITHM=INSTANT` tells MySQL to change only the definition, and to **refuse** if it can’t, instead of quietly copying a 2-million-row table while blocking writes. Laravel’s schema builder says it with one modifier, `->instant()` (and `->lock(\'none\')` or `->inplace()` for the changes in the table below). Only the session timeout is written in SQL:',
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_05_12_000001_add_cancel_reason_to_bookings_table.php',
+          path: 'database/migrations/2027_07_06_000001_add_cancel_reason_to_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
@@ -74,16 +76,21 @@ return new class extends Migration
     {
         DB::statement('SET SESSION lock_wait_timeout = 5');            // wait 5 s for the table, then fail: never queue the site behind us
 
-        DB::statement('ALTER TABLE bookings ADD COLUMN cancel_reason VARCHAR(64) NULL, ALGORITHM=INSTANT');   // or refuse, never copy
+        Schema::table('bookings', function (Blueprint $table) {
+            $table->string('cancel_reason', 64)->nullable()->instant();   // ALGORITHM=INSTANT: or refuse, never copy
+        });
     }
 
     public function down(): void
     {
         DB::statement('SET SESSION lock_wait_timeout = 5');
-        DB::statement('ALTER TABLE bookings DROP COLUMN cancel_reason, ALGORITHM=INSTANT');
+
+        Schema::table('bookings', function (Blueprint $table) {
+            $table->dropColumn('cancel_reason')->instant();
+        });
     }
 };`,
-          after: ['The same two lines go into every migration on a table that takes live traffic: `bookings`, `properties`, `external_blocks`, `scheduled_messages`, `outbox_messages`. Code review asks for them; a migration on a new, empty table doesn’t need them.'],
+          after: ['The timeout and the modifier go into every migration on a table that takes live traffic: `bookings`, `properties`, `external_blocks`, `scheduled_messages`, `outbox_messages`. Code review asks for them; a migration on a new, empty table doesn’t need them.'],
         },
         {
           title: 'Which changes are instant',
@@ -92,7 +99,8 @@ return new class extends Migration
             ['Add or drop a column, rename one, change a default', '**INSTANT**', 'a moment; only the definition changes'],
             ['Add an index', 'INPLACE', 'reads and writes continue; seconds to minutes'],
             ['Make a column wider within its size class (`VARCHAR(64)` → `VARCHAR(200)`)', 'INPLACE', 'reads and writes continue'],
-            ['Change a column’s type (`INT` → `BIGINT`), `NULL` → `NOT NULL`, change a charset', '**COPY**', 'the table is rebuilt row by row; **writes are blocked** the whole time'],
+            ['`NULL` → `NOT NULL`', '**INPLACE**, with a rebuild', 'reads and writes continue, but the whole table is rewritten: minutes of disk work and replica lag on a big table'],
+            ['Change a column’s type (`INT` → `BIGINT`), change a charset', '**COPY**', 'the table is rebuilt row by row; **writes are blocked** the whole time'],
           ],
           after: [
             'For a COPY change on a large live table, use a tool that never blocks writes: **gh-ost** or **pt-online-schema-change** build a copy of the table with the change, keep it in sync while they copy, and swap the two in a moment at the end. Or avoid the type change: add a new column (instant), fill it in batches (part 3), move the code to it, and drop the old one in a later deploy.',
@@ -103,15 +111,17 @@ return new class extends Migration
     {
       title: 'The fix, part 2: long reports never run on the primary',
       text: [
-        'Metabase reads from the read replica from scene 42 instead, with its own MySQL user that can only read, and a time limit so no dashboard query runs for half an hour. Run on the **replica** server:',
+        'Metabase reads from the read replica from scene 42 instead, with its own MySQL user that can only read, and a time limit so no dashboard query runs for half an hour. The user is created on the **primary**, because users replicate like every other change; Metabase then connects to the replica’s address. The time limit is set on the replica only:',
       ],
       blocks: [
         {
-          path: 'mysql (on the replica)',
+          path: 'mysql',
           lang: 'sql',
-          code: String.raw`CREATE USER 'metabase'@'10.0.%' IDENTIFIED BY 'a-long-random-password';
+          code: String.raw`-- on the primary:
+CREATE USER 'metabase'@'10.0.%' IDENTIFIED BY 'a-long-random-password';
 GRANT SELECT ON pms.* TO 'metabase'@'10.0.%';            -- read only
 
+-- on the replica:
 SET PERSIST max_execution_time = 120000;                 -- any SELECT on this server stops after 2 minutes (in ms)`,
           after: [
             'A long query on the replica still holds metadata locks, but on the **replica’s** copy of the tables. The migration runs on the primary, and the replica applies it afterwards, where a two-minute limit means it waits two minutes at most.',
@@ -216,11 +226,11 @@ it('does nothing the second time', function () {
       text: ['The postmortem’s second finding: the primary’s disk was at 85%, and most of it was one table nobody had looked at since scene 8.'],
       incident: {
         channel: '#incidents',
-        when: 'Tuesday 22:47',
+        when: 'Tuesday 23:02',
         messages: [
           ['Monitoring', '**Replica lag 2,410 s** and rising · search and quote pages read the replica (scene 42)'],
-          ['Mona · support', 'Two guests booked cottages that search showed as free, and were told at checkout they are taken. The calendar pages show bookings from an hour ago as free.'],
-          ['Jonas · developer', 'At 22:05 I started the cleanup we agreed on: `DELETE FROM webhook_events WHERE created_at < NOW() - INTERVAL 90 DAY`. It’s still running on the primary. **31 million rows**: every Stripe and channel webhook since launch.'],
+          ['Mona · support', 'Two guests booked cottages that search showed as free, and were told at checkout they are taken. The calendar pages show bookings from half an hour ago as free.'],
+          ['Jonas · developer', 'At 21:30 I started the cleanup we agreed on: `DELETE FROM webhook_events WHERE created_at < NOW() - INTERVAL 90 DAY`. It finished on the primary at 22:22, with no errors. **31 million rows**: three years of Stripe and channel webhooks.'],
         ],
       },
       sections: [
@@ -228,14 +238,14 @@ it('does nothing the second time', function () {
           title: 'The broken code',
           blocks: [
             {
-              path: 'mysql (on the primary, 22:05)',
+              path: 'mysql (on the primary, 21:30)',
               broken: true,
               fragment: true,
               lang: 'sql',
               code: String.raw`DELETE FROM webhook_events WHERE created_at < NOW() - INTERVAL 90 DAY;   -- the bug: 31 million rows in one transaction`,
               after: [
-                'One statement is one transaction. Without an index on `created_at` it reads all 38 million rows, locking each one it deletes, and writes 31 million row images to the undo log and the binary log. Nothing is visible to the replica until it **commits**, 52 minutes later. Then the replica has to apply the same 31 million deletes, one transaction it can’t split, while every other change queues behind it: that is the 40 minutes of lag.',
-                'The booking itself was never wrong: the availability check reads the primary inside a transaction (scene 42). Search said "free" from a replica 40 minutes old, and the booking said "taken". Annoying, not an overbooking.',
+                'One statement is one transaction. Without an index on `created_at` it reads all 38 million rows, locking each one it deletes, and writes 31 million row images to the undo log and the binary log. Nothing is visible to the replica until it **commits**, 52 minutes later, at 22:22. Then the replica has to apply the same 31 million deletes, one transaction it can’t split, while every other change queues behind it. At 23:02 it had been working on it for 40 minutes: that is the lag, and it kept growing until the replica finished at 23:14.',
+                'The booking itself was never wrong: the availability check reads the primary inside a transaction (scene 42). Search said "free" from a replica 40 minutes behind, and the booking said "taken". Annoying, not an overbooking.',
               ],
             },
           ],
@@ -294,11 +304,13 @@ class WebhookEvent extends Model
             {
               title: 'Each batch must find its rows through an index',
               text: ['Without an index, every batch of 1,000 would scan the table from the start. Adding an index is an online change (the scene’s first fix): reads and writes continue while it builds.'],
-              path: 'database/migrations/2026_05_13_000001_add_prune_index_to_webhook_events_table.php',
+              path: 'database/migrations/2027_07_07_000001_add_prune_index_to_webhook_events_table.php',
               code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
@@ -306,20 +318,25 @@ return new class extends Migration
     {
         DB::statement('SET SESSION lock_wait_timeout = 5');            // as above: never queue the site behind us
 
-        DB::statement('ALTER TABLE webhook_events ADD INDEX webhook_events_status_created_at_index (status, created_at), ALGORITHM=INPLACE, LOCK=NONE');
+        Schema::table('webhook_events', function (Blueprint $table) {
+            $table->index(['status', 'created_at'])->inplace()->lock('none');   // ALGORITHM=INPLACE, LOCK=NONE: built while writes continue, or refused
+        });
     }
 
     public function down(): void
     {
         DB::statement('SET SESSION lock_wait_timeout = 5');
-        DB::statement('ALTER TABLE webhook_events DROP INDEX webhook_events_status_created_at_index, ALGORITHM=INPLACE, LOCK=NONE');
+
+        Schema::table('webhook_events', function (Blueprint $table) {
+            $table->dropIndex(['status', 'created_at']);                // dropping an index only changes the definition
+        });
     }
 };`,
             },
             {
-              title: 'The backlog, the first time',
-              text: ['Jonas’s DELETE was killed and rolled back (another 20 minutes, which is why you never start one at 22:05 without a plan). The 31 million old rows went the same way the nightly prune will go, by hand, in quiet hours, watching the replica:'],
-              path: 'terminal (production, the next three nights)',
+              title: 'The first run, watched',
+              text: ['Nothing could shorten that night: the DELETE had committed, and stopping the replica would only make it start the same transaction again. Searches were pointed at the primary until it caught up. The first prune was run by hand the next evening, watching the replica:'],
+              path: 'terminal (production, the next evening)',
               fragment: true,
               lang: 'shell',
               code: String.raw`php artisan model:prune --model="App\Models\WebhookEvent" --chunk=1000
@@ -357,7 +374,7 @@ mysql -e "SHOW REPLICA STATUS\G" | grep Seconds_Behind_Source        # stays at 
               ],
               after: [
                 'Partitioning pays off for tables that are append-only, queried by time, and so large that even batched deletes can’t keep up: billions of rows of logs, metrics or events with no unique key of their own. None of our tables is that today. The rule we keep: retention first (decide how long a row lives), batched deletes second, partitioning only when the numbers say the deletes can’t keep up.',
-                '**Archiving** is the third option, for rows that must be kept but not in the hot database: bookings are kept for five years for the Danish bookkeeping act, and at 20,000 a day they are small enough to stay where they are. A table of large rows that must be kept, like old payloads, would be copied to object storage (S3, as JSON lines per day) before the prune deletes it.',
+                '**Archiving** is the third option, for rows that must be kept but not in the hot database: bookings are kept for five years for the Danish bookkeeping act, and at 2,000 a day they are small enough to stay where they are. A table of large rows that must be kept, like old payloads, would be copied to object storage (S3, as JSON lines per day) before the prune deletes it.',
               ],
             },
           ],

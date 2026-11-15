@@ -162,7 +162,7 @@ class AppServiceProvider extends ServiceProvider
           id: 'table-accounts',
           title: '`accounts`',
           text: ['One account owns the properties. A host company is one account.'],
-          path: 'database/migrations/2026_01_01_000001_create_accounts_table.php',
+          path: 'database/migrations/2024_04_01_000001_create_accounts_table.php',
           code: migration(String.raw`        Schema::create('accounts', function (Blueprint $table) {
             $table->id();
             $table->string('name');
@@ -173,7 +173,7 @@ class AppServiceProvider extends ServiceProvider
           id: 'table-users',
           title: '`users`',
           text: ['Laravel’s own table, plus the account the user is working in right now.'],
-          path: 'database/migrations/2026_01_01_000002_add_current_account_to_users_table.php',
+          path: 'database/migrations/2024_04_01_000002_add_current_account_to_users_table.php',
           code: migration(String.raw`        Schema::table('users', function (Blueprint $table) {
             $table->foreignId('current_account_id')->nullable()->constrained('accounts')->nullOnDelete();
         });`),
@@ -182,7 +182,7 @@ class AppServiceProvider extends ServiceProvider
           id: 'table-memberships',
           title: '`memberships`',
           text: ['Users work in an account with a role. The unique index makes "one role per person per account" a database rule.'],
-          path: 'database/migrations/2026_01_01_000003_create_memberships_table.php',
+          path: 'database/migrations/2024_04_01_000003_create_memberships_table.php',
           code: migration(String.raw`        Schema::create('memberships', function (Blueprint $table) {
             $table->id();
             $table->foreignId('account_id')->constrained()->cascadeOnDelete();
@@ -196,7 +196,7 @@ class AppServiceProvider extends ServiceProvider
           id: 'table-properties',
           title: '`properties`',
           text: ['The timezone and the check-in and check-out times live on the property: "check-in at 15:00" means nothing without them (scene 2).'],
-          path: 'database/migrations/2026_01_01_000004_create_properties_table.php',
+          path: 'database/migrations/2024_04_01_000004_create_properties_table.php',
           code: migration(String.raw`        Schema::create('properties', function (Blueprint $table) {
             $table->id();
             $table->foreignId('account_id')->constrained()->cascadeOnDelete();
@@ -211,14 +211,13 @@ class AppServiceProvider extends ServiceProvider
             $table->unsignedInteger('cleaning_fee_cents')->nullable();    // null = no cleaning fee
             $table->char('currency', 3);                              // ISO 4217, e.g. EUR
             $table->timestamps();
-            $table->index('account_id');
         });`),
         },
         {
           id: 'table-bookings',
           title: '`bookings`',
           text: ['A stay is `[check_in, check_out)`: the guest leaves on the check-out day (scene 2). The composite index serves the overlap query every new booking runs (scene 3).'],
-          path: 'database/migrations/2026_01_01_000005_create_bookings_table.php',
+          path: 'database/migrations/2024_04_01_000005_create_bookings_table.php',
           code: migration(String.raw`        Schema::create('bookings', function (Blueprint $table) {
             $table->id();
             $table->foreignId('property_id')->constrained();
@@ -241,7 +240,7 @@ class AppServiceProvider extends ServiceProvider
           id: 'table-payments',
           title: '`payments`',
           text: ['One row per Stripe PaymentIntent. The unique `provider_payment_id` means the same Stripe payment can never be recorded twice.'],
-          path: 'database/migrations/2026_01_01_000006_create_payments_table.php',
+          path: 'database/migrations/2024_04_01_000006_create_payments_table.php',
           code: migration(String.raw`        Schema::create('payments', function (Blueprint $table) {
             $table->id();
             $table->foreignId('booking_id')->constrained();

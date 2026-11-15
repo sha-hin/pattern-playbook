@@ -105,7 +105,7 @@ class BookingChangesController extends Controller
           ],
           after: [
             'Every change during the sync skips one row and shows another twice. The duplicate is harmless; the partner’s system ignores a booking it already has. The skipped one is a lost booking. On a busy evening that is several a night, and nobody gets an error.',
-            'Ordering by `id` wouldn’t save it either: a cancelled or deleted row shifts the rest the same way. The problem is the offset itself: a position in a list that keeps changing.',
+            'Ordering by `id` wouldn’t save it either: a deleted row, or one that drops out of the filter, shifts the rest the same way. The problem is the offset itself: a position in a list that keeps changing.',
           ],
         },
       ],
@@ -224,7 +224,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class Deprecated
 {
-    /** Usage: Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes' (since, sunset, successor). */
+    /** Usage: Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes' (since, sunset, successor). */
     public function handle(Request $request, Closure $next, string $since, string $sunset, string $successor): Response
     {
         $token = $request->user()?->currentAccessToken();
@@ -257,9 +257,11 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PropertyController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
@@ -281,13 +283,14 @@ Route::get('/v1/search', SearchController::class);
 Route::middleware(['auth:sanctum', SetCurrentAccount::class, Idempotent::class])->prefix('v1')->group(function (): void {
     Route::get('/properties', [PropertyController::class, 'index']);             // the current account's properties
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
     Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property');
 
     Route::get('/bookings', [BookingController::class, 'index']);
     Route::get('/bookings/changes', BookingChangesController::class)               // before {booking}: "changes" is not an id
-        ->middleware(Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes');
+        ->middleware(Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes');
     Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
     Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking');
     Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking');
@@ -301,6 +304,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class, Idempotent::class])
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 
     Route::post('/api-tokens', [ApiTokenController::class, 'store']);               // Monday: tokens for partners (scene 39 shows the page)
     Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy']);
@@ -338,9 +343,9 @@ Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   
 inner join properties on properties.id = bookings.property_id
 where properties.account_id = 7
   and bookings.updated_at >= '2027-06-02 20:00:00'
-  and bookings.updated_at <  '2027-06-03 19:58:12'
-  and (bookings.updated_at > '2027-06-03 08:14:09'
-       or (bookings.updated_at = '2027-06-03 08:14:09' and bookings.id > 9412))   -- after the last row of page 1
+  and bookings.updated_at <  '2027-06-14 19:58:12'
+  and (bookings.updated_at > '2027-06-14 08:14:09'
+       or (bookings.updated_at = '2027-06-14 08:14:09' and bookings.id > 9412))   -- after the last row of page 1
 order by bookings.updated_at asc, bookings.id asc
 limit 101                                                                        -- one extra row: is there a next page?`,
         after: ['No `OFFSET`: page 50 costs the same as page 1, which `paginate()` can’t say. A composite index on `(updated_at, id)` would serve this query directly; at our size the account’s properties narrow it first, and `EXPLAIN` (scene 34) says when that stops being true.'],
@@ -417,7 +422,7 @@ it('keeps v1 working, and says it is deprecated', function () {
         ->getJson('/api/v1/bookings/changes?since=2027-06-01')
         ->assertOk()
         ->assertJsonStructure(['data', 'meta' => ['current_page', 'last_page']])     // partners still on v1 are not broken
-        ->assertHeader('Deprecation', '@' . strtotime('2027-06-03 00:00:00 UTC'))
+        ->assertHeader('Deprecation', '@' . strtotime('2027-06-15 00:00:00 UTC'))
         ->assertHeader('Sunset', 'Wed, 01 Dec 2027 00:00:00 GMT')
         ->assertHeader('Link', '</api/v2/bookings/changes>; rel="successor-version"');
 });`,

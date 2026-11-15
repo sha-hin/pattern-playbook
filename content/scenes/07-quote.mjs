@@ -321,7 +321,7 @@ final class QuoteBuilder
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_02_02_000001_add_pricing_to_properties_table.php',
+          path: 'database/migrations/2024_06_03_000001_add_pricing_to_properties_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -402,7 +402,7 @@ final class PriceQuoter
       text: ['The receipt, the host statement and the tax report all need the parts, so the booking stores every line, not just the total.'],
       blocks: [
         {
-          path: 'database/migrations/2026_02_02_000002_create_booking_line_items_table.php',
+          path: 'database/migrations/2024_06_03_000002_create_booking_line_items_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -605,12 +605,57 @@ class QuoteController extends Controller
 }`,
         },
         {
-          text: ['The price page’s route is public, because guests aren’t logged in when they look at prices:'],
+          text: ['The host’s offer screen has its own endpoint. It prices an offer and stores nothing; the host sends the guest the result:'],
+          path: 'app/Http/Controllers/CustomOfferController.php',
+          code: String.raw`<?php
+
+namespace App\Http\Controllers;
+
+use App\Bookings\Stay;
+use App\Models\Property;
+use App\Money\Money;
+use App\Pricing\LineItem;
+use App\Pricing\PriceQuoter;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+class CustomOfferController extends Controller
+{
+    public function __invoke(Request $request, Property $property, PriceQuoter $quoter): JsonResponse
+    {
+        $data = $request->validate([
+            'check_in' => ['required', 'date_format:Y-m-d', 'after_or_equal:today'],
+            'check_out' => ['required', 'date_format:Y-m-d', 'after:check_in'],
+            'nightly_rate_cents' => ['required', 'integer', 'min:1'],
+            'discount_bps' => ['required', 'integer', 'min:0', 'max:10000'],      // 500 = 5%
+        ]);
+
+        $quote = $quoter->customOffer(
+            $property,
+            Stay::fromDates($data['check_in'], $data['check_out']),
+            Money::of($data['nightly_rate_cents'], $property->currency),
+            $data['discount_bps'],
+        );
+
+        return response()->json([
+            'lines' => array_map(fn (LineItem $line): array => [
+                'type' => $line->type->value,
+                'description' => $line->description,
+                'amount' => $line->amount->amount,
+            ], $quote->lines),
+            'total' => ['amount' => $quote->total()->amount, 'currency' => $quote->total()->currency->value],
+        ]);
+    }
+}`,
+        },
+        {
+          text: ['The price page’s route is public, because guests aren’t logged in when they look at prices; the offer route is for hosts:'],
           path: 'routes/api.php',
           code: String.raw`<?php
 
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use Illuminate\Support\Facades\Route;
@@ -619,6 +664,10 @@ use Illuminate\Support\Facades\Route;
 Route::get('/v1/properties/{property}/quote', QuoteController::class);   // public: guests aren't logged in
 
 Route::post('/v1/properties/{property}/bookings', [BookingController::class, 'store'])
+    ->middleware('auth:sanctum')
+    ->can('createBooking', 'property');
+
+Route::post('/v1/properties/{property}/offers', CustomOfferController::class)   // a host prices an offer for one guest
     ->middleware('auth:sanctum')
     ->can('createBooking', 'property');
 
@@ -753,6 +802,12 @@ it('builds a host’s custom offer with the same order and the same tax', functi
 
     expect(array_map(fn (LineItem $line): int => $line->amount->amount, $quote->lines))->toBe([91_000, -4_550, 6_000, 9_245])
         ->and($quote->total()->amount)->toBe(101_695);               // no weekly discount on top of the host's own
+});
+
+it('prices a custom offer for the host over the API', function () {
+    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/offers", [
+        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'nightly_rate_cents' => 13_000, 'discount_bps' => 500,
+    ])->assertOk()->assertJsonPath('lines.1.amount', -4_550)->assertJsonPath('total.amount', 101_695);
 });
 
 it('stores every line with the booking', function () {

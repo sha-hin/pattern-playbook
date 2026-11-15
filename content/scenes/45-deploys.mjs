@@ -7,7 +7,7 @@ export default {
     when: 'Wednesday 16:05',
     messages: [
       ['Mona · support', 'Guests arriving today still got door codes with the **old format**, after the 14:00 fix. Eleven guests couldn’t get in, the last at 15:50.'],
-      ['Karim · developer', 'The web servers ran the new code from 14:00. The messages are sent by queue jobs, and Horizon’s workers were still running **the 13:00 code**. At 16:00 Horizon restarted them after their memory limit, and from then on the messages were right.'],
+      ['Karim · developer', 'The web servers ran the new code from 14:00. The messages are sent by queue jobs, and Horizon’s workers were still running **the 13:00 code**. At 16:00 I restarted Horizon by hand, and from then on the messages were right.'],
       ['Sara · tech lead', 'Our deploy script never restarts the workers. It never has. We were lucky until today.'],
     ],
   },
@@ -114,7 +114,7 @@ command=php /var/www/pms/current/artisan horizon
 user=www-data
 autostart=true
 autorestart=true
-stopwaitsecs=660                         ; longer than the slowest job (600 s, scene 17): a deploy never cuts one off
+stopwaitsecs=180                         ; longer than the slowest job (120 s, scene 17): a deploy never cuts one off
 stdout_logfile=/var/www/pms/shared/storage/logs/horizon.log
 
 [program:reverb]
@@ -122,11 +122,13 @@ command=php /var/www/pms/current/artisan reverb:start --host=0.0.0.0 --port=8080
 user=www-data
 autostart=true
 autorestart=true
-minfds=65536                             ; one open file per WebSocket connection: the default 1,024 is a hard ceiling
-stdout_logfile=/var/www/pms/shared/storage/logs/reverb.log`,
+stdout_logfile=/var/www/pms/shared/storage/logs/reverb.log
+
+; and one line in /etc/supervisor/supervisord.conf, in its [supervisord] section:
+;   minfds=65536                         ; Supervisor’s own open-file limit, inherited by what it starts: one file per WebSocket connection`,
           after: [
-            '`minfds` is the open-file limit scene 32 promised: every browser tab with a calendar open is one connection, and every connection is a file descriptor. At the default of 1,024, the 1,025th host is refused.',
-            'The load balancer must keep WebSocket connections open: its idle timeout goes above Reverb’s ping interval (30 seconds by default), or it cuts quiet connections every minute.',
+            '`minfds` is the open-file limit scene 32 promised. It is a setting of Supervisor itself, in the `[supervisord]` section, not of one program: every browser tab with a calendar open is one connection, and every connection is a file descriptor. At the default of 1,024, the 1,025th host is refused.',
+            'The load balancer must keep WebSocket connections open: its idle timeout goes above the 60 seconds after which Reverb pings a quiet connection, or it cuts quiet connections before the ping keeps them alive.',
           ],
         },
       ],
@@ -134,7 +136,7 @@ stdout_logfile=/var/www/pms/shared/storage/logs/reverb.log`,
     {
       title: 'The fix, part 3: two servers, one schedule',
       text: [
-        'Since the busy Sunday (scene 42) there are two app servers behind the load balancer, and both run the same cron line. Each server’s scheduler would run every task. `withoutOverlapping()` only stops two runs at the **same time**: if server A finishes `bookings:expire-holds` in 200 ms, server B starts it again a second later. `onOneServer()` takes a lock in Redis, shared by both servers, so only the first server to reach a task in a given minute runs it (scene 9 promised this).',
+        'Since last Sunday there are two app servers behind the load balancer (the last action from scene 42’s postmortem), and both run the same cron line. Each server’s scheduler would run every task. `withoutOverlapping()` only stops two runs at the **same time**: if server A finishes `bookings:expire-holds` in 200 ms, server B starts it again a second later. `onOneServer()` takes a lock in Redis, shared by both servers, so only the first server to reach a task in a given minute runs it (scene 9 promised this).',
         'It works because nothing is kept on one server: sessions, cache, locks and queues all live in Redis (Foundation), and the database is shared. A server can be added or removed without anyone noticing.',
       ],
       blocks: [
@@ -142,8 +144,11 @@ stdout_logfile=/var/www/pms/shared/storage/logs/reverb.log`,
           path: 'routes/console.php',
           code: String.raw`<?php
 
+use App\Jobs\PushAvailability;
 use App\Jobs\SyncIcalFeed;
+use App\Models\ChannelListing;
 use App\Models\IcalFeed;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Schedule;
 
 // Every app server runs the scheduler once a minute:  * * * * * php artisan schedule:run
@@ -159,6 +164,13 @@ Schedule::call(function (): void {
 Schedule::command('channels:poll')->everyTenMinutes()->withoutOverlapping()->onOneServer();
 Schedule::command('messages:send-due')->everyMinute()->withoutOverlapping()->onOneServer();
 Schedule::command('bookings:revert-unpaid-changes')->everyMinute()->withoutOverlapping()->onOneServer();
+Schedule::call(function (): void {
+    ChannelListing::query()
+        ->where('push_due_at', '<', now()->subMinutes(2))               // a push should have started by now
+        ->where(fn (Builder $q) => $q->whereNull('last_pushed_at')->orWhereColumn('last_pushed_at', '<', 'push_due_at'))
+        ->lazyById()
+        ->each(fn (ChannelListing $listing) => PushAvailability::dispatch($listing));   // unique per listing: never a second one waiting
+})->everyMinute()->name('push-missed-calendars')->withoutOverlapping()->onOneServer();
 Schedule::command('outbox:relay')->everyMinute()->withoutOverlapping()->onOneServer();   // one relay at a time keeps the order
 Schedule::command('model:prune')->dailyAt('04:20')->withoutOverlapping()->onOneServer();            // outbox after a week, webhooks after 90 days`,
         },

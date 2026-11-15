@@ -107,7 +107,7 @@ MEILISEARCH_KEY=change-me-to-a-long-random-key`,
 ],`,
         },
         {
-          path: 'database/migrations/2026_05_05_000001_add_description_to_properties_table.php',
+          path: 'database/migrations/2027_06_23_000001_add_description_to_properties_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -421,9 +421,11 @@ final class EloquentPropertyRepository implements PropertyRepository
         return Property::query()
             ->where('city', $criteria->city)                            // the (city, name) index from scene 42
             ->where('max_guests', '>=', $criteria->guests)
-            ->when($criteria->text, fn (Builder $query, string $text) => $query->where(
-                fn (Builder $words) => $words->where('name', 'like', "%{$text}%")->orWhere('description', 'like', "%{$text}%"),
-            ))
+            ->when($criteria->text, function (Builder $query, string $text): void {
+                $like = '%'.addcslashes($text, '%_\\').'%';                // a guest's "100%" is text, not a wildcard
+
+                $query->where(fn (Builder $words) => $words->where('name', 'like', $like)->orWhere('description', 'like', $like));
+            })
             ->availableFor($criteria->stay)
             ->orderBy('name')
             ->limit($criteria->limit)
@@ -643,6 +645,9 @@ class SearchController extends Controller
         <testsuite name="Feature">
             <directory>tests/Feature</directory>
         </testsuite>
+        <testsuite name="Concurrency">
+            <directory>tests/Concurrency</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>
@@ -659,6 +664,8 @@ class SearchController extends Controller
         <env name="SESSION_DRIVER" value="array"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="BCRYPT_ROUNDS" value="4"/>
+        <env name="STRIPE_SECRET" value="sk_test_fake"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="whsec_test"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
         <env name="SCOUT_DRIVER" value="null"/>
     </php>
@@ -716,6 +723,7 @@ use App\Properties\EloquentPropertyRepository;
 use App\Properties\MeilisearchPropertyRepository;
 use App\Properties\PropertyRepository;
 use App\Properties\SearchCriteria;
+use Illuminate\Support\Facades\Artisan;
 
 beforeEach(function () {
     $this->seaView = Property::factory()->create(['name' => 'Harbour loft', 'city' => 'Copenhagen', 'max_guests' => 4, 'description' => 'Sea view and a sauna']);
@@ -728,6 +736,8 @@ dataset('stores', [
     'MySQL' => fn (): PropertyRepository => app(EloquentPropertyRepository::class),
     'Meilisearch' => function (): PropertyRepository {
         config(['scout.driver' => 'meilisearch']);
+        Artisan::call('scout:flush', ['model' => Property::class]);               // the real index still holds the last run's rows
+        Artisan::call('scout:sync-index-settings');                              // filterable attributes, as production has them
         Property::all()->searchable();                                             // index the three properties
         retry(30, fn () => expect(Property::search('')->raw()['estimatedTotalHits'])->toBe(3), 100);   // indexing is asynchronous
 
@@ -799,11 +809,11 @@ it('searches through the endpoint without knowing which store answered', functio
   followups: [
     {
       id: 'reindex',
-      title: 'Follow-up, the same afternoon: an amenities filter, and search shows half the cottages',
-      text: ['Hygge Homes’ next request arrived with the fix: “Let guests filter on sea view and sauna.” A new filterable field means every document must be sent again.'],
+      title: 'Follow-up, two days later: an amenities filter, and search shows half the cottages',
+      text: ['Hygge Homes’ next request arrived the same day as the fix: “Let guests filter on sea view and sauna.” A new filterable field means every document must be sent again.'],
       incident: {
         channel: '#support',
-        when: 'Monday 16:30',
+        when: 'Wednesday 16:30',
         messages: [
           ['Mona · support', 'Since about 15:50 search shows **half** the cottages in Skagen, and a different half every few minutes. Hosts are calling: “my cottage disappeared”.'],
           ['Jonas · developer', 'That’s me. I shipped the amenities filter, then ran `scout:sync-index-settings`, `scout:flush` and `scout:import` on production. The import is at **11,000 of 21,000**.'],
@@ -823,7 +833,7 @@ it('searches through the endpoint without knowing which store answered', functio
 
 namespace App\Enums;
 
-/** Every amenity a listing can have. One shared instance per case, for the whole process: PHP's own flyweights. */
+/** Every amenity a listing can have. */
 enum Amenity: string
 {
     case Sauna = 'sauna';
@@ -857,12 +867,11 @@ enum Amenity: string
     }
 }`,
               after: [
-                'The column stores codes like `sea_view`, and the model hands out enum cases. `Amenity::from(\'sauna\')` doesn’t create anything: it returns the one `Sauna` object that exists for the whole process. 20,000 properties that all have a sauna hold 20,000 references to **one** object. That is the **Flyweight** pattern: share immutable objects that many users need, instead of a copy each. PHP enums are flyweights by design, so nobody here writes one.',
-                'Measured on PHP 8.3, 20,000 properties with 15 amenities each: **66.8 MB** with a new object per amenity per property, **7.7 MB** with the shared enum cases, almost all of it the arrays themselves. A flyweight must also be **immutable**, or one property changing “Sauna” would change it for all; enum cases can’t be changed at all, which is what makes sharing them safe.',
+                'The column stores codes like `sea_view`, and the model hands out enum cases through the cast below.',
               ],
             },
             {
-              path: 'database/migrations/2026_05_06_000001_add_amenities_to_properties_table.php',
+              path: 'database/migrations/2027_06_30_000001_add_amenities_to_properties_table.php',
               code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -1113,9 +1122,11 @@ final class EloquentPropertyRepository implements PropertyRepository
         return Property::query()
             ->where('city', $criteria->city)                            // the (city, name) index from scene 42
             ->where('max_guests', '>=', $criteria->guests)
-            ->when($criteria->text, fn (Builder $query, string $text) => $query->where(
-                fn (Builder $words) => $words->where('name', 'like', "%{$text}%")->orWhere('description', 'like', "%{$text}%"),
-            ))
+            ->when($criteria->text, function (Builder $query, string $text): void {
+                $like = '%'.addcslashes($text, '%_\\').'%';                // a guest's "100%" is text, not a wildcard
+
+                $query->where(fn (Builder $words) => $words->where('name', 'like', $like)->orWhere('description', 'like', $like));
+            })
             ->when($criteria->amenities, function (Builder $query, array $amenities): void {
                 foreach ($amenities as $amenity) {
                     $query->whereJsonContains('amenities', $amenity->value);   // the same rule as Meilisearch's filter
@@ -1286,6 +1297,7 @@ use App\Properties\EloquentPropertyRepository;
 use App\Properties\MeilisearchPropertyRepository;
 use App\Properties\PropertyRepository;
 use App\Properties\SearchCriteria;
+use Illuminate\Support\Facades\Artisan;
 
 beforeEach(function () {
     $this->seaView = Property::factory()->create(['name' => 'Harbour loft', 'city' => 'Copenhagen', 'max_guests' => 4, 'description' => 'Sea view and a sauna', 'amenities' => [Amenity::SeaView, Amenity::Sauna]]);
@@ -1298,6 +1310,8 @@ dataset('stores', [
     'MySQL' => fn (): PropertyRepository => app(EloquentPropertyRepository::class),
     'Meilisearch' => function (): PropertyRepository {
         config(['scout.driver' => 'meilisearch']);
+        Artisan::call('scout:flush', ['model' => Property::class]);               // the real index still holds the last run's rows
+        Artisan::call('scout:sync-index-settings');                              // filterable attributes, as production has them
         Property::all()->searchable();                                             // index the three properties
         retry(30, fn () => expect(Property::search('')->raw()['estimatedTotalHits'])->toBe(Property::count()), 100);   // indexing is asynchronous
 
@@ -1318,15 +1332,8 @@ it('filters on amenities the same way in both stores', function (Closure $store)
 
     expect($repository->search($criteria([Amenity::SeaView, Amenity::Sauna]))->pluck('id')->all())->toBe([$this->seaView->id])   // both, not one
         ->and($repository->search($criteria([Amenity::SeaView]))->pluck('id')->sort()->values()->all())->toBe([$this->seaView->id, $plain->id]);
-})->with('stores')->group('meilisearch');
-
-it('shares one object per amenity across every property', function () {
-    $hut = Property::factory()->create(['amenities' => [Amenity::SeaView]]);
-
-    expect($hut->fresh()->amenities->first())->toBe($this->seaView->fresh()->amenities->first())   // the very same instance
-        ->and($hut->fresh()->amenities->first())->toBe(Amenity::SeaView);
-});`,
-            after: ['Mutation: drop the `whereJsonContains()` loop from the MySQL store and the second test fails for MySQL only: the fallback would show every cottage. The third test is the Flyweight, proven: two properties, one object.'],
+})->with('stores')->group('meilisearch');`,
+            after: ['Mutation: drop the `whereJsonContains()` loop from the MySQL store and the second test fails for MySQL only: the fallback would show every cottage.'],
           },
           {
             path: 'tests/Feature/ReindexPropertiesTest.php',

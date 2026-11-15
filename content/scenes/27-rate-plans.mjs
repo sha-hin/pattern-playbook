@@ -19,7 +19,7 @@ export default {
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_20_000001_create_rate_plans_tables.php',
+          path: 'database/migrations/2025_10_09_000001_create_rate_plans_tables.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;

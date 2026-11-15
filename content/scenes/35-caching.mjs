@@ -6,8 +6,8 @@ export default {
     channel: '#finance',
     when: 'Thursday 10:40',
     messages: [
-      ['Ingrid · host, Skagen cottages', 'I raised August from **€180 to €220** at 09:00. Since then I’ve had **23 bookings** for August, all at €180. The calendar shows €220 everywhere.'],
-      ['Lina · finance', 'That is **€1,840** less than the prices she set, across those 23 bookings. Same pattern for two other hosts who changed prices this morning.'],
+      ['Ingrid · host, Skagen cottages', 'I raised August from **€180 to €220** at 09:00. Since then I’ve had **14 bookings** for August, and **9 of them** were charged €180 a night. The calendar shows €220 everywhere.'],
+      ['Lina · finance', 'That is **€1,840** less than the prices she set, across those 9 bookings. Same pattern for two other hosts who changed prices this morning.'],
       ['Karim · developer', 'Last week we cached the nightly rates for an hour to speed up search and quotes. The bookings read the same cache. Nothing clears it when a price changes.'],
     ],
   },
@@ -73,6 +73,7 @@ final class NightlyRates
 }`,
           after: [
             'Two mistakes, one line. **What** is cached: `PriceQuoter` uses `NightlyRates` for the quote page and for `CreateBooking` alike, so the price a guest **pays** came from a cache up to an hour old. And **when** it expires: only after the hour, because nothing in the app removes the entry when a price changes.',
+            'Why 9 of 14: an entry is cached per property **and date range**. A stay somebody had already asked a quote for before 09:00 kept its old prices for the rest of the hour; a stay nobody had looked at was priced fresh. Which guests paid less was luck.',
             'A cached price on a page is a display problem: the guest sees €180 and is charged €220, and the booking flow shows the difference before payment. A cached price at checkout is a money problem, which is this incident.',
           ],
         },
@@ -301,7 +302,7 @@ final readonly class CachedNightlyRates implements NightlyPrices
     {
       title: 'The fix, part 3: only the quote page gets the stand-in',
       text: [
-        'By default, anything that needs `NightlyPrices` gets the real class. The quote controller is the one exception, and the container says so in one line: when `QuoteController` asks for a `PriceQuoter`, build it with the cached rates.',
+        'By default, anything that needs `NightlyPrices` gets the real class. The quote controller is the one exception, and the container says so in one line: when `QuoteController` is built and its constructor asks for a `PriceQuoter`, give it one with the cached rates.',
       ],
       blocks: [
         {
@@ -379,6 +380,48 @@ class AppServiceProvider extends ServiceProvider
     }
 }`,
           after: ['`CreateBooking`, `ChangeBookingDates` and everything else keep getting a `PriceQuoter` with the real `NightlyRates`, so every price a guest pays is read from the database.'],
+        },
+        {
+          title: 'The controller asks in its constructor',
+          text: ['A contextual binding is applied while the container **builds** a class, so it only reaches constructor parameters. Scene 7’s controller took the quoter as an argument of `__invoke()`; Laravel resolves those with a plain `make()`, which would hand it the real rates and silently skip the cache. The quoter moves to the constructor:'],
+          path: 'app/Http/Controllers/QuoteController.php',
+          code: String.raw`<?php
+
+namespace App\Http\Controllers;
+
+use App\Bookings\Stay;
+use App\Models\Property;
+use App\Pricing\LineItem;
+use App\Pricing\PriceQuoter;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+class QuoteController extends Controller
+{
+    public function __construct(private readonly PriceQuoter $quoter)   // built with the cached rates (AppServiceProvider)
+    {
+    }
+
+    public function __invoke(Request $request, Property $property): JsonResponse
+    {
+        $dates = $request->validate([
+            'check_in' => ['required', 'date_format:Y-m-d', 'after_or_equal:today'],
+            'check_out' => ['required', 'date_format:Y-m-d', 'after:check_in'],
+        ]);
+
+        $quote = $this->quoter->quote($property, Stay::fromDates($dates['check_in'], $dates['check_out']));
+
+        return response()->json([
+            'lines' => array_map(fn (LineItem $line): array => [
+                'type' => $line->type->value,
+                'description' => $line->description,
+                'amount' => $line->amount->amount,
+            ], $quote->lines),
+            'total' => ['amount' => $quote->total()->amount, 'currency' => $quote->total()->currency->value],
+        ]);
+    }
+}`,
+          after: ['The test below is what proves the wiring: with the quoter back in `__invoke()`, "serves the quote from the cache" goes red.'],
         },
       ],
     },
@@ -634,7 +677,7 @@ class Property extends Model
 }`,
           after: [
             'Model observers only see changes made through Eloquent. A bulk `RatePlanSeason::where(...)->update([...])` fires no events, so price changes always go through models, or bump the version themselves.',
-            'For the 23 bookings: they were charged what the guests saw and accepted at checkout. Support offers each host the choice to keep them or ask the guest for the difference; the code never changes a confirmed booking’s price on its own.',
+            'For the 9 bookings: they were charged what the guests saw and accepted at checkout. Support offers each host the choice to keep them or ask the guest for the difference; the code never changes a confirmed booking’s price on its own.',
           ],
         },
       ],
@@ -761,9 +804,9 @@ it('moves every listing on a shared plan to new prices', function () {
         channel: '#ops',
         when: 'Thursday 14:20',
         messages: [
-          ['Mona · support', 'Since about 13:30 hosts are **logged out every few minutes**. Six tickets. And Ingrid says a quote showed **€180** again for ten minutes, an hour after she changed it.'],
-          ['Jonas · developer', 'Redis is at its 2 GB `maxmemory`. `evicted_keys` went from 0 to **1.9 million** since 13:00. Horizon shows 212 delayed channel pushes that never ran.'],
-          ['Karim · developer', 'Every quote now writes a key per property and date range, half a million of them. Cache, sessions, queues and locks all live in the **same Redis**, and it is set to `allkeys-lru`: when it’s full, it deletes whatever was used least recently. That includes sessions, delayed jobs, and our price-version counters.'],
+          ['Mona · support', 'Since about 13:30 hosts are **logged out every few minutes**. Six tickets. And Ingrid raised September twice today, to €200 and then to €220 at 13:40. She says quotes showed **€200** again for ten minutes after the second change.'],
+          ['Jonas · developer', 'Redis is at its 2 GB `maxmemory`. `evicted_keys` went from 0 to **1.9 million** since 13:00. And 37 properties were pushed to the channels twice in the same minute: their unique-job locks were gone.'],
+          ['Karim · developer', 'Every quote now writes a key per property and date range, each with a list of serialized prices: millions of them a day. Cache, sessions, queues and locks all live in the **same Redis**, and it is set to `allkeys-lru`: when it’s full, it deletes whatever was used least recently. That includes sessions, locks, and our price-version counters.'],
         ],
       },
       sections: [
@@ -779,8 +822,8 @@ it('moves every listing on a shared plan to new prices', function () {
               code: String.raw`maxmemory 2gb
 maxmemory-policy allkeys-lru     # the bug: right for a cache, wrong for the queue, sessions, locks and counters in the same instance`,
               after: [
-                '`allkeys-lru` is the right policy for a cache: when memory is full, forget the oldest unused entry, and the app recomputes it. It is the wrong policy for anything that **is** data. A host’s session idle for 20 minutes looks exactly like an old quote. So do the `queues:channels:delayed` set of jobs waiting for a `Retry-After` (scene 16), and the unique-job and overlap locks (scene 17).',
-                'And `price-version:{id}` from the fix above. Evict Ingrid’s counter and it reads 0; her next price change bumps it to 1; and every `v1` quote cached **before** that change, still inside its 30 minutes, is reachable again. That was the €180.',
+                '`allkeys-lru` is the right policy for a cache: when memory is full, forget the oldest unused entry, and the app recomputes it. It is the wrong policy for anything that **is** data. A host’s session idle for 20 minutes looks exactly like an old quote. So do the unique-job and overlap locks (scene 17) and the rate-limit counters (scene 16): each is a key that sits untouched until someone needs it.',
+                'And `price-version:{id}` from the fix above. Evict Ingrid’s counter and it reads 0; her next price change bumps it to 1; and every `v1` quote cached **before** that change, still inside its 30 minutes, is reachable again. That was the €200: cached under `v1` after her first change, and reachable again when her second change bumped an evicted counter back to 1.',
               ],
             },
           ],
@@ -962,6 +1005,9 @@ final class PriceVersion
         <testsuite name="Feature">
             <directory>tests/Feature</directory>
         </testsuite>
+        <testsuite name="Concurrency">
+            <directory>tests/Concurrency</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>
@@ -978,6 +1024,8 @@ final class PriceVersion
         <env name="SESSION_DRIVER" value="array"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="BCRYPT_ROUNDS" value="4"/>
+        <env name="STRIPE_SECRET" value="sk_test_fake"/>
+        <env name="STRIPE_WEBHOOK_SECRET" value="whsec_test"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
     </php>
 </phpunit>`,

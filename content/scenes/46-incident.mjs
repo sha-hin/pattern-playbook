@@ -6,7 +6,7 @@ export default {
     channel: '#incidents',
     when: 'Thursday 09:30',
     messages: [
-      ['Monitoring', '**Horizon: channels queue wait 41 min** (normal: under 10 s) · 4,800 jobs pending · 0 processed in the last 12 minutes'],
+      ['Monitoring', '**Horizon: channels queue wait 41 min** (normal: under 10 s) · 4,800 jobs pending · 31 processed in the last 12 minutes (normal: about 2,400)'],
       ['Mona · support', 'Hosts say Airbnb and Booking.com aren’t showing changes from this morning.'],
       ['Karim · developer', '`dmesg` on worker-2: **Out of memory: Killed process 31337 (php)**, four times since 07:00. Supervisor restarts Horizon each time.'],
     ],
@@ -30,9 +30,15 @@ $ tail storage/logs/horizon.log
 # no "DONE", no "FAIL": the process vanished in the middle of the job
 
 $ php artisan queue:failed
-# empty: a process killed by the kernel never gets to record a failure`,
+# empty: a process killed by the kernel never gets to record a failure
+
+$ free -m
+               total        used        free      shared  buff/cache   available
+Mem:            5944        5861          41          12          42          31
+Swap:           4095        3954         141`,
           after: [
-            'Three facts. The kernel, not PHP, kills the workers: PHP’s own `memory_limit` never fires. Each worker reaches **about 2 GB** first. And killed jobs aren’t failed, they are **reserved**: Redis hands them out again only after `retry_after` (660 seconds, scene 17). Four workers dying in turn, each leaving its jobs invisible for 11 minutes, is a queue that barely moves.',
+            'Three facts. The kernel, not PHP, kills the workers: PHP’s own `memory_limit` never fires. Each worker reaches **about 2 GB** first. And killed jobs aren’t failed, they are **reserved**: Redis hands them out again only after `retry_after` (180 seconds, scene 17). Four workers dying in turn, each leaving its jobs invisible for three minutes, is a queue that barely moves.',
+            'And between the kills the server is out of memory: four workers near 2 GB don’t fit in 6 GB, so the kernel pushes their pages to swap and reads them back on almost every access. A worker that pushed a listing in a second now takes minutes, a fresh one included, because it shares the same starved server. That is the 31 jobs in 12 minutes: not stopped, crawling.',
           ],
         },
       ],
@@ -46,7 +52,7 @@ $ php artisan queue:failed
             ['Worker memory (channels)', 'Last week', 'Since Tuesday’s 14:00 deploy'],
             ['After start', '62 MB', '62 MB'],
             ['After 1,000 jobs', '64 MB', '1.1 GB'],
-            ['Shape', 'flat', '**a straight line up, ~1 MB per job**, until the kill'],
+            ['Shape', 'flat', '**a straight line up, ~1 MB per property pushed**, until the kill'],
           ],
           after: [
             'A spike would mean one big job. A straight line up means something is **kept** after every job and never released: a leak. It started with a deploy, so the cause is in that deploy’s diff.',
@@ -245,14 +251,14 @@ final class AvailabilityRuns
             'queue' => ['channels'],
             'maxProcesses' => 4,                            // more workers wouldn't help: the channels' limits are the limit
             'tries' => 0,
-            'timeout' => 600,                               // a full push can take minutes; still < retry_after (660)
+            'timeout' => 60,                                // a push is one request: three tries of 10 s at most
             'memory' => 256,
             'maxJobs' => 1000,
             'maxTime' => 3600,
         ],
     ],
 ],`,
-          after: ['Horizon checks `memory` **after** each job and restarts the worker cleanly. That is why the old setting of 2048 was the real failure: with 4 workers × 2 GB on a 6 GB server, the kernel was always going to kill one first.'],
+          after: ['Horizon checks `memory` **after** each job and restarts the worker cleanly. That is why the old setting of 2048 was the real failure: 4 workers × 2 GB never fit on a 6 GB server, so it swapped, crawled, and then the kernel killed one, every time, before Horizon’s check could fire.'],
         },
         {
           title: 'Someone is told, before hosts are',
@@ -304,7 +310,7 @@ class HorizonServiceProvider extends HorizonApplicationServiceProvider
           table: [
             ['', 'Postmortem: channels queue stalled, Thursday 07:00–10:05'],
             ['Impact', '3 hours of delayed or stale availability on Airbnb and Booking.com; 2 overbookings caught by scene 18’s check'],
-            ['Cause', 'A static array in `AvailabilityRuns`, added Tuesday as a cache, grew ~1 MB per job in long-running workers and returned stale calendars'],
+            ['Cause', 'A static array in `AvailabilityRuns`, added Tuesday as a cache, grew ~1 MB per property pushed in long-running workers and returned stale calendars'],
             ['Why it reached production', 'Tests run each job once in a fresh process: a static that grows can’t show up there. Review read it as a harmless cache'],
             ['Why it took 3 hours to see', 'Horizon’s `memory` was 2048 MB (raised to hide an older leak), and nothing alerted on queue wait times'],
             ['Actions', '1. Static array removed (done). 2. `memory` 256, `maxJobs` and `maxTime` on every supervisor (done). 3. Wait-time alerts to on-call (done). 4. An arch test forbids static properties in `app/` outside a short allowlist (scene 47). 5. Find the older leak the 2048 MB hid (owner: Karim)'],

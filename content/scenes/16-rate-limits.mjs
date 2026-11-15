@@ -7,7 +7,7 @@ export default {
     when: 'Friday 09:40',
     messages: [
       ['Alert · channels', 'Airbnb: **429 Too Many Requests** on 100% of calls since 09:12. 31,000 requests in the last 30 minutes.'],
-      ['Sara · tech lead', 'Airbnb’s partner team says we sent 40 times our limit, and our app key is blocked until 10:15. Every booking made in that hour is a possible double booking.'],
+      ['Sara · tech lead', 'Airbnb’s partner team says we sent 17 times our limit, and our app key is blocked until 10:15. Every booking made in that hour is a possible double booking.'],
     ],
   },
   sections: [
@@ -293,7 +293,7 @@ final readonly class BookingComApi implements ChannelApi
       title: 'The fix, part 3: one rate limit around every channel',
       text: [
         'Waiting for a 429 is already too late: by then the channel is counting us. Each channel publishes a request limit, and every worker must stay under it **together**. That has nothing to do with how Airbnb or Booking.com work, so it doesn’t go **into** the adapters. It goes **around** them: a class that implements the same `ChannelApi` interface, holds another `ChannelApi`, adds one behaviour, and passes the call on.',
-        'A Redis counter shared by every worker counts our calls per channel per minute. At the limit, the call isn’t made at all, and the caller is told how long to wait, exactly like a 429 from the channel. `RateLimiter::attempt()` is atomic in Redis, so twenty workers can’t all slip through at the same instant.',
+        'A Redis counter shared by every worker counts our calls per channel per minute. At the limit, the call isn’t made at all, and the caller is told how long to wait, exactly like a 429 from the channel. The order matters: **count, then call**. `RateLimiter::hit()` is one atomic increment in Redis and returns the new count, so the twenty-first worker in the same instant sees 61 and stops. `RateLimiter::attempt()` looks shorter but checks first, runs the call, and counts afterwards: twenty workers can all pass the check before any of them has counted, and a call that throws is never counted at all.',
       ],
       blocks: [
         {
@@ -337,9 +337,11 @@ final readonly class ThrottledChannelApi implements ChannelApi
     {
         $key = "channel-api:{$this->channel}";
 
-        if (RateLimiter::attempt($key, $this->perMinute, $call, decaySeconds: 60) === false) {
+        if (RateLimiter::hit($key, decaySeconds: 60) > $this->perMinute) {   // count first: one atomic increment in Redis
             throw ChannelRateLimited::wait($this->channel, RateLimiter::availableIn($key));
         }
+
+        $call();
     }
 }`,
         },

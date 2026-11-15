@@ -6,7 +6,7 @@ export default {
     channel: '#support',
     when: 'Wednesday 22:10',
     messages: [
-      ['Guest (Airbnb) · to the Skagen cottages', '21:41 “Check-in from **15:00**, see you tomorrow!” 21:42 “You can come from **12:00**, the cleaning is done early.” **Which one is it?** We booked a ferry for 11:00.'],
+      ['Guest · to the Skagen cottages', '21:41 “Check-in from **15:00**, see you tomorrow!” 21:42 “You can come from **12:00**, the cleaning is done early.” **Which one is it?** We booked a ferry for 11:00.'],
       ['Sofie · co-host', 'I answered 15:00. I had no idea Emil was in the same conversation. His answer only showed up when I reloaded the page.'],
       ['Karim · developer', 'The inbox fetches the conversation when the page opens, and that’s it. Nobody sees who else has it open, who is typing, or a reply sent a minute ago. Support counts 9 double answers since it went live on Monday.'],
     ],
@@ -15,11 +15,11 @@ export default {
     {
       title: 'Last week’s feature: the inbox',
       text: [
-        'Every booking has one conversation with its guest. Guest messages arrive from the channels and by email reply, and are stored with `author = guest`; how they are received doesn’t change in this scene. Owners and co-hosts read the thread and reply from the inbox, and the reply goes to the guest on the channel the guest chose (scene 25).',
+        'Every booking has one conversation with its guest. Guest messages arrive from the channels and by email reply, and are stored with `author = guest`; how they are received doesn’t change in this scene, except for one line: the code that stores a guest message dispatches the same `MessagePosted` event as a host’s reply (part 2), so it reaches the open inboxes too. Owners and co-hosts read the thread and reply from the inbox, and the reply goes to the guest on the channel the guest chose (scene 25).',
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_22_000002_create_conversation_messages_table.php',
+          path: 'database/migrations/2025_10_13_000001_create_conversation_messages_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -515,9 +515,11 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
 use App\Http\Controllers\StayRulesController;
@@ -534,6 +536,7 @@ Route::get('/v1/search', SearchController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
     Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property');
@@ -552,6 +555,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -725,7 +730,7 @@ it('keeps the thread from cleaners', function () {
         ->assertForbidden();
 });`,
         after: [
-          'Mutations: drop the `seen_up_to` check and the first test fails with 201 and two notifications, the incident. Count guest messages as missed too and the third test fails. Return `true` instead of the user’s details from the channel callback, and the presence test fails: Laravel answers 403, because a presence channel must say **who** joined.',
+          'Mutations: drop the `seen_up_to` check and the first test fails with 201 and two notifications, the incident. Count guest messages as missed too and the third test fails. Return `true` instead of the user’s details from the channel callback, and the presence test fails: Laravel signs the join with `true` where the user’s details belong, so nobody in the conversation could see **who** joined.',
         ],
       },
     ],

@@ -195,6 +195,7 @@ use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
 use App\Http\Controllers\QuoteController;
@@ -210,6 +211,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
 
     Route::get('/bookings', [BookingController::class, 'index']);
     Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
@@ -233,14 +235,16 @@ Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   
     },
     {
       title: 'The fix, part 2: the door code is a secret',
-      text: ['Stored encrypted, like scene 13’s tokens, hidden from every API response, and filled into a message only if that message is actually being sent within 48 hours of the guest’s check-in moment, whatever the template says. Two independent checks: the template rule above and this one.'],
+      text: ['Until today the code sat in a plain `door_code` string column on the booking (if your app doesn’t have it yet, create it as `text` directly). Now it is stored encrypted, like scene 13’s tokens, hidden from every API response, and filled into a message only if that message is actually being sent within 48 hours of the guest’s check-in moment, whatever the template says. Two independent checks: the template rule above and this one.'],
       blocks: [
         {
-          path: 'database/migrations/2026_04_13_000001_add_door_code_to_bookings_table.php',
+          path: 'database/migrations/2025_04_14_000001_encrypt_door_codes_on_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -248,7 +252,12 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('bookings', function (Blueprint $table) {
-            $table->text('door_code')->nullable();                     // encrypted: a few digits become ~200 characters
+            $table->text('door_code')->nullable()->change();           // encrypted: a few digits become ~200 characters
+        });
+
+        DB::table('bookings')->whereNotNull('door_code')->lazyById()->each(function (object $booking): void {
+            DB::table('bookings')->where('id', $booking->id)
+                ->update(['door_code' => Crypt::encryptString($booking->door_code)]);   // what the "encrypted" cast reads
         });
     }
 };`,

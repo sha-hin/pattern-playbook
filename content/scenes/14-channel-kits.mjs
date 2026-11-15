@@ -1,13 +1,13 @@
 // Scene 14 · Abstract Factory: one matching set of objects per channel.
 
 export default {
-  description: 'For two days every Booking.com reservation webhook was rejected, because a refactor built the Booking.com signature checker with Airbnb’s secret. Fix it in Laravel with an Abstract Factory: one kit per channel that creates its API client, signature verifier and payload mapper from that channel’s own configuration, so the parts can’t be mixed.',
+  description: 'For a day every Booking.com reservation webhook was rejected, because a refactor built the Booking.com signature checker with Airbnb’s secret. Fix it in Laravel with an Abstract Factory: one kit per channel that creates its API client, signature verifier and payload mapper from that channel’s own configuration, so the parts can’t be mixed.',
   incident: {
     channel: '#incidents',
     when: 'Wednesday 16:45',
     messages: [
-      ['Ahmed · host', 'A family just arrived at the Nyhavn flat with a **Booking.com reservation made on Monday night**. Nordic Stays has never heard of it, and the flat is occupied by another guest.'],
-      ['Karim · developer', 'Since Monday’s refactor, **every** Booking.com webhook got a 401 from us: the Booking.com verifier was built with **Airbnb’s secret**, one copied line. Booking.com retried for a day, then gave up. 14 reservations never reached us.'],
+      ['Ahmed · host', 'A family just arrived at the Nyhavn flat with a **Booking.com reservation made last night**. Nordic Stays has never heard of it, and the flat is occupied by another guest.'],
+      ['Karim · developer', 'Since yesterday’s refactor (scene 13), **every** Booking.com webhook got a 401 from us: the Booking.com verifier was built with **Airbnb’s secret**, one copied line. Booking.com retries each one for a day and then gives up; the first ones just did. 14 reservations never reached us.'],
     ],
   },
   sections: [
@@ -15,7 +15,7 @@ export default {
       title: 'The broken code',
       blocks: [
         {
-          path: 'app/Providers/ChannelServiceProvider.php (before, after Monday’s refactor)',
+          path: 'app/Providers/ChannelServiceProvider.php (before, after Tuesday’s refactor)',
           broken: true, fragment: true,
           code: String.raw`// three lists, kept in sync by hand
 $this->app->singleton('channel.clients', fn () => [
@@ -451,7 +451,7 @@ class CloseChannelDates implements ShouldQueue
         {
           title: 'Bookings know their channel',
           text: ['While webhooks now find their way in, the booking they belong to needs the same care: a reservation id is only unique **within** its channel (Airbnb and Booking.com both use plain numbers for some ids), so the pair is the key. `channel` is null for direct bookings, and MySQL allows any number of nulls in a unique index.'],
-          path: 'database/migrations/2026_03_04_000001_add_channel_to_bookings_table.php',
+          path: 'database/migrations/2024_09_11_000001_add_channel_to_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -608,6 +608,7 @@ use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -617,6 +618,10 @@ use Illuminate\Support\Facades\Route;
 Route::get('/v1/properties/{property}/quote', QuoteController::class);   // public: guests aren't logged in
 
 Route::post('/v1/properties/{property}/bookings', [BookingController::class, 'store'])
+    ->middleware('auth:sanctum')
+    ->can('createBooking', 'property');
+
+Route::post('/v1/properties/{property}/offers', CustomOfferController::class)   // a host prices an offer for one guest
     ->middleware('auth:sanctum')
     ->can('createBooking', 'property');
 
@@ -860,7 +865,7 @@ it('never applies a Booking.com cancellation to an Airbnb booking with the same 
 
     postChannel(Channel::BookingCom, $payload, 'X-Booking-Signature', bookingComSignature($payload))->assertOk();
 
-    expect($airbnb->fresh()->status)->toBe(BookingStatus::Confirmed)                     // the incident
+    expect($airbnb->fresh()->status)->toBe(BookingStatus::Confirmed)                     // the same id on another channel is another booking
         ->and(Booking::where('channel', Channel::BookingCom)->sole()->status)->toBe(BookingStatus::Cancelled);
 });
 

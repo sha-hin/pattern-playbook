@@ -38,7 +38,7 @@ PushAvailability::forProperty($booking->property);
       text: ['An overbooking is a fact the host has to act on, so it gets a table. The unique pair means detecting the same clash twice records it once.'],
       blocks: [
         {
-          path: 'database/migrations/2026_03_10_000001_create_overbookings_table.php',
+          path: 'database/migrations/2024_09_18_000001_create_overbookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -54,7 +54,6 @@ return new class extends Migration
             $table->foreignId('property_id')->constrained();
             $table->foreignId('booking_id')->constrained();                 // the booking that arrived later
             $table->foreignId('conflicting_booking_id')->constrained('bookings');
-            $table->timestamp('resolved_at')->nullable();                   // the host moved a guest, or one cancelled
             $table->timestamps();
             $table->unique(['booking_id', 'conflicting_booking_id']);
         });
@@ -73,11 +72,6 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class Overbooking extends Model
 {
     protected $fillable = ['property_id', 'booking_id', 'conflicting_booking_id'];
-
-    protected function casts(): array
-    {
-        return ['resolved_at' => 'datetime'];
-    }
 
     public function booking(): BelongsTo
     {

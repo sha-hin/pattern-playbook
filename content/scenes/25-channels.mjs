@@ -62,7 +62,7 @@ public function via(object $notifiable): array
       text: ['Last week’s release added two columns for the form. They stay as they are:'],
       blocks: [
         {
-          path: 'database/migrations/2026_04_14_000001_add_contact_channel_to_bookings_table.php',
+          path: 'database/migrations/2025_04_15_000001_add_contact_channel_to_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -390,6 +390,7 @@ final class CreateBooking
       title: 'The fix, part 2: a message says what, never how',
       text: [
         'A notification answers two questions: **which channel** this recipient wants (`via()`), and **what the message looks like** on each channel (`toMail()`, `toSms()`, `toWhatsApp()`). It never sends anything.',
+        'This is for the messages hosts write: arrival instructions, reminders, review requests. The booking confirmation (scene 6) and the cancellation notice (scene 22) stay on email on purpose: they are records a guest keeps and forwards.',
       ],
       blocks: [
         {
@@ -575,11 +576,700 @@ class SmsChannel
       ],
     },
     {
-      title: 'The fix, part 5: WhatsApp, with templates Meta approves',
+      title: 'The fix, part 5: a WhatsApp channel',
       text: [
-        'WhatsApp needs one more channel class, posting to Meta’s WhatsApp Cloud API. Unlike SMS, WhatsApp decides what a business may send, and its rules shape the design more than the code does:',
+        'WhatsApp is one more channel class, posting to Meta’s WhatsApp Cloud API. It has the same shape as the SMS channel:',
       ],
       blocks: [
+        {
+          path: 'app/Notifications/Channels/WhatsAppChannel.php',
+          code: String.raw`<?php
+
+namespace App\Notifications\Channels;
+
+use Illuminate\Notifications\Notification;
+use Illuminate\Support\Facades\Http;
+use LogicException;
+
+class WhatsAppChannel
+{
+    public function send(object $notifiable, Notification $notification): void
+    {
+        $to = $notifiable->routeNotificationFor('whatsapp', $notification)
+            ?? throw new LogicException('No WhatsApp number for this recipient.');
+
+        $config = config('services.whatsapp');                                 // token, api_version, phone_number_id
+
+        Http::withToken($config['token'])
+            ->timeout(10)
+            ->post("https://graph.facebook.com/{$config['api_version']}/{$config['phone_number_id']}/messages", [
+                'messaging_product' => 'whatsapp',
+                'to' => ltrim($to, '+'),                                       // WhatsApp wants the number without "+"
+                'type' => 'text',
+                'text' => ['body' => $notification->toWhatsApp($notifiable)],
+            ])
+            ->throw();
+    }
+}`,
+          after: ['Adding a channel took one class and a `toWhatsApp()` method on the message, as the Bridge below promises. SMS went live with this deploy. WhatsApp stays switched off until it has been tried on a real phone: that is the follow-up at the end of this scene.'],
+        },
+        {
+          title: 'Configuration',
+          text: ['Both channels read their settings from `config/services.php`:'],
+          path: 'config/services.php',
+          code: String.raw`<?php
+
+// Credentials for the services Nordic Stays talks to. Values come from .env, never from code.
+return [
+
+    'stripe' => [
+        'secret' => env('STRIPE_SECRET'),
+        'version' => env('STRIPE_API_VERSION'),              // the API version your Stripe account is pinned to
+        'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),     // checks that a webhook really comes from Stripe
+    ],
+
+    'airbnb' => [
+        'base_url' => env('AIRBNB_BASE_URL'),
+        'token_url' => env('AIRBNB_TOKEN_URL'),
+        'client_id' => env('AIRBNB_CLIENT_ID'),
+        'client_secret' => env('AIRBNB_CLIENT_SECRET'),
+        'webhook_secret' => env('AIRBNB_WEBHOOK_SECRET'),
+        'requests_per_minute' => env('AIRBNB_REQUESTS_PER_MINUTE', 60),   // a little under the partner's published limit
+    ],
+
+    'booking_com' => [
+        'base_url' => env('BOOKING_COM_BASE_URL'),
+        'username' => env('BOOKING_COM_USERNAME'),
+        'password' => env('BOOKING_COM_PASSWORD'),
+        'webhook_secret' => env('BOOKING_COM_WEBHOOK_SECRET'),
+        'requests_per_minute' => env('BOOKING_COM_REQUESTS_PER_MINUTE', 60),
+    ],
+
+    'sms' => [
+        'url' => env('SMS_API_URL'),                          // your SMS provider's "send message" endpoint
+        'token' => env('SMS_API_TOKEN'),
+        'from' => env('SMS_FROM', 'NordicStays'),             // the sender name guests see
+    ],
+
+    'whatsapp' => [
+        'token' => env('WHATSAPP_TOKEN'),
+        'api_version' => env('WHATSAPP_API_VERSION', 'v21.0'),
+        'phone_number_id' => env('WHATSAPP_PHONE_NUMBER_ID'),   // the business number, from Meta's dashboard
+        'business_account_id' => env('WHATSAPP_BUSINESS_ACCOUNT_ID'),   // where templates are submitted and approved
+    ],
+
+];`,
+        },
+        {
+          text: ['The values come from your SMS provider’s dashboard and from Meta’s WhatsApp Business dashboard:'],
+          path: '.env (add these lines)',
+          lang: 'env',
+          fragment: true,
+          code: String.raw`SMS_API_URL=https://api.your-sms-provider.example/v1/messages
+SMS_API_TOKEN=
+SMS_FROM=NordicStays
+WHATSAPP_TOKEN=
+WHATSAPP_API_VERSION=v21.0
+WHATSAPP_PHONE_NUMBER_ID=
+WHATSAPP_BUSINESS_ACCOUNT_ID=`,
+        },
+      ],
+    },
+  ],
+  reveal: {
+    names: ['Bridge'],
+    rules: [['Bridge', 'When something varies in two directions, keep each direction in its own set of classes and connect them through one interface, so either side can grow without the other.']],
+    drawing: {
+      bad: [
+        ...messages.map((label, i) => ['b', 8, rows[i], 84, 32, label, 'n']),
+        ...channels.map((label, i) => ['b', 208, rows[i], 84, 32, label, 'n']),
+        ...rows.flatMap(from => rows.map(to => ['a', 92, from + 16, 206, to + 16, '', 'x'])),
+      ],
+      good: [
+        ['b', 4, 8, 96, 150, '', 'i'],
+        ['b', 200, 8, 96, 150, '', 'i'],
+        ...messages.map((label, i) => ['b', 12, rows[i], 80, 32, label, 'n']),
+        ...channels.map((label, i) => ['b', 208, rows[i], 80, 32, label, 'v2']),
+        ['a', 100, 83, 198, 83, '', 'k'],
+        ['t', 150, 75, 'send()', 'kv', 'middle'],
+      ],
+      badCaption: 'Every message carries code for every channel: 3 × 3 = 9 places that send.',
+      goodCaption: 'Messages say what; channels deliver. They meet in one place, send(): 3 + 3 classes.',
+    },
+    points: [
+      'One side is **what is said**: `GuestMessage`, `BookingCancelledNotice`, `OverbookingDetected`. The other is **how it’s delivered**: mail, SMS, WhatsApp.',
+      'A new message works on every channel at once. A new channel (push notifications, say) is one class, plus one `toX()` method on the messages that should use it.',
+      'Laravel built the bridge; your part is to keep the sides apart: no HTTP calls inside a message, no wording inside a channel.',
+    ],
+    whenNot: [
+      'One message, one way of delivering it: a plain Mailable is simpler.',
+      'Two sides that don’t really vary on their own. The test: can every item on one side work with every item on the other?',
+    ],
+  },
+  afterReveal: [
+    {
+      title: 'Hosts choose too',
+      text: ['Hosts are users, so their choice lives on their own row, and the overbooking alert reads it. The same SMS channel delivers it; only the message is different.'],
+      blocks: [
+        {
+          text: ['Two columns on `users`:'],
+          path: 'database/migrations/2025_04_16_000001_add_notification_settings_to_users_table.php',
+          code: String.raw`<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('phone')->nullable();                           // E.164
+            $table->json('notification_channels')->nullable();            // e.g. ["mail", "sms"]; null = mail only
+        });
+    }
+};`,
+        },
+        {
+          text: ['The user casts the list, and tells `SmsChannel` where to send:'],
+          path: 'app/Models/User.php',
+          code: String.raw`<?php
+
+namespace App\Models;
+
+use App\Enums\MembershipRole;
+use App\Notifications\Channels\SmsChannel;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Illuminate\Notifications\Notification;
+use Laravel\Sanctum\HasApiTokens;
+
+class User extends Authenticatable
+{
+    use HasApiTokens, HasFactory, Notifiable;
+
+    protected $fillable = ['name', 'email', 'password'];
+
+    protected $hidden = ['password', 'remember_token'];
+
+    protected function casts(): array
+    {
+        return ['email_verified_at' => 'datetime', 'password' => 'hashed', 'notification_channels' => 'array'];
+    }
+
+    public function accounts(): BelongsToMany
+    {
+        return $this->belongsToMany(Account::class, 'memberships')
+            ->using(Membership::class)
+            ->withPivot('role')
+            ->withTimestamps();
+    }
+
+    public function currentAccount(): BelongsTo
+    {
+        return $this->belongsTo(Account::class, 'current_account_id');
+    }
+
+    /** The user's role in an account, or null when they are not a member. */
+    public function roleIn(int $accountId): ?MembershipRole
+    {
+        return $this->accounts->firstWhere('id', $accountId)?->pivot->role;
+    }
+
+    /** Where this user wants alerts: what they chose in their settings, mail when they never chose. @return list<string> */
+    public function alertChannels(): array
+    {
+        $known = ['mail' => 'mail', 'sms' => SmsChannel::class];              // what a host can choose
+
+        return array_values(array_intersect_key($known, array_flip($this->notification_channels ?? ['mail'])));
+    }
+
+    /** The number SmsChannel sends to: $notifiable->routeNotificationFor('sms') calls this. */
+    public function routeNotificationForSms(Notification $notification): ?string
+    {
+        return $this->phone;
+    }
+}`,
+          after: ['For a user, Laravel turns `routeNotificationFor(\'sms\')` into a call to `routeNotificationForSms()`.'],
+        },
+        {
+          text: ['The overbooking alert from scene 18 reads the host’s choice in `via()`, and gets a short SMS version:'],
+          path: 'app/Notifications/OverbookingDetected.php',
+          code: String.raw`<?php
+
+namespace App\Notifications;
+
+use App\Models\Overbooking;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+
+class OverbookingDetected extends Notification implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Overbooking $overbooking)
+    {
+    }
+
+    /** @return list<string> */
+    public function via(object $notifiable): array
+    {
+        return $notifiable->alertChannels();                              // the user's own choice (scene 25)
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        $later = $this->overbooking->booking;
+        $earlier = $this->overbooking->conflictingBooking;
+
+        return (new MailMessage())
+            ->error()
+            ->subject("Overbooking at {$later->property->name}")
+            ->line("{$later->guest_name} ({$later->channel?->value}) and {$earlier->guest_name} ({$earlier->channel?->value}) are both booked for nights between {$later->check_in->toDateString()} and {$later->check_out->toDateString()}.")
+            ->line('The earlier booking keeps the property. Please contact the later guest about another property or a cancellation through their channel.');
+    }
+
+    public function toSms(object $notifiable): string
+    {
+        return "Overbooking at {$this->overbooking->booking->property->name}. Details in your email and the app.";
+    }
+}`,
+        },
+        {
+          title: 'Where the host sets it',
+          text: ['One small endpoint for the settings page. SMS needs a number to send to:'],
+          path: 'app/Http/Controllers/NotificationSettingsController.php',
+          code: String.raw`<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+class NotificationSettingsController extends Controller
+{
+    public function __invoke(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'channels' => ['required', 'array', 'min:1'],                 // at least one way to reach them
+            'channels.*' => ['distinct', Rule::in(['mail', 'sms'])],
+            'phone' => [
+                Rule::requiredIf(fn (): bool => in_array('sms', (array) $request->input('channels'), true)),   // SMS needs a number
+                'nullable',
+                'regex:/^\+[1-9]\d{7,14}$/',                                // E.164: +4512345678
+            ],
+        ]);
+
+        $request->user()->forceFill(['phone' => $data['phone'] ?? null, 'notification_channels' => $data['channels']])->save();
+
+        return response()->json(['channels' => $data['channels'], 'phone' => $data['phone'] ?? null]);
+    }
+}`,
+        },
+        {
+          path: 'routes/api.php',
+          code: String.raw`<?php
+
+use App\Http\Controllers\AccountMemberController;
+use App\Http\Controllers\BookingController;
+use App\Http\Controllers\BookingPaymentController;
+use App\Http\Controllers\CancelBookingController;
+use App\Http\Controllers\ChangeDatesController;
+use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
+use App\Http\Controllers\MarkBookingPaidController;
+use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
+use App\Http\Controllers\QuoteController;
+use App\Http\Controllers\StripeWebhookController;
+use App\Http\Middleware\SetCurrentAccount;
+use Illuminate\Support\Facades\Route;
+
+// Laravel serves this file under /api.
+
+// Public: guests aren't logged in when they look at prices.
+Route::get('/v1/properties/{property}/quote', QuoteController::class);
+
+// Everything a host does: logged in, inside one current account, every id checked by a policy.
+Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
+    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
+
+    Route::get('/bookings', [BookingController::class, 'index']);
+    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
+    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking');
+    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking');
+    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking');
+    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking');
+    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking');
+
+    Route::post('/members', [AccountMemberController::class, 'store']);         // invite someone to the current account
+    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
+
+    Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
+});
+
+// Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
+Route::post('/webhooks/stripe', StripeWebhookController::class);
+Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   // {channel} is the Channel enum: vrbo is a 404`,
+        },
+      ],
+    },
+  ],
+  tests: {
+    summary: 'The incident, each channel chosen, and what SMS and WhatsApp receive',
+    blocks: [
+      {
+        path: 'tests/Feature/GuestChannelsTest.php',
+        code: String.raw`<?php
+
+use App\Enums\GuestChannel;
+use App\Jobs\SendScheduledMessage;
+use App\Models\Booking;
+use App\Models\MessageTemplate;
+use App\Models\ScheduledMessage;
+use App\Notifications\Channels\SmsChannel;
+use App\Notifications\Channels\WhatsAppChannel;
+use App\Notifications\GuestMessage;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Notification;
+
+function messageFor(GuestChannel $channel): ScheduledMessage
+{
+    $booking = Booking::factory()->create(['guest_channel' => $channel, 'guest_phone' => '+4512345678', 'guest_name' => 'Søren']);
+    $template = MessageTemplate::forceCreate([
+        'account_id' => $booking->property->account_id, 'name' => 'Hi', 'trigger' => 'booking_confirmed', 'subject' => 'Hi',
+        'body' => 'Hi {guest_name}, welcome to {property_name}. See you soon!',
+    ]);
+
+    return ScheduledMessage::forceCreate(['booking_id' => $booking->id, 'message_template_id' => $template->id, 'send_at' => now()]);
+}
+
+it('sends an SMS, and no email, to a guest who chose SMS', function () {
+    Notification::fake();
+
+    app()->call([new SendScheduledMessage(messageFor(GuestChannel::Sms)), 'handle']);
+
+    Notification::assertSentOnDemand(GuestMessage::class, fn (GuestMessage $n, array $channels): bool => $channels === [SmsChannel::class]);
+});
+
+it('delivers by the channel the guest chose', function (GuestChannel $choice, string $channel) {
+    Notification::fake();
+
+    app()->call([new SendScheduledMessage(messageFor($choice)), 'handle']);
+
+    Notification::assertSentOnDemand(GuestMessage::class, fn (GuestMessage $n, array $channels): bool => $channels === [$channel]);
+})->with([
+    [GuestChannel::Mail, 'mail'],
+    [GuestChannel::Sms, SmsChannel::class],
+    [GuestChannel::WhatsApp, WhatsAppChannel::class],
+]);
+
+it('sends the rendered text to the guest’s number by SMS', function () {
+    config(['services.sms' => ['url' => 'https://sms.test/messages', 'token' => 't', 'from' => 'NordicStays']]);
+    Http::fake(['sms.test/*' => Http::response(['id' => 'm1'])]);
+
+    $message = messageFor(GuestChannel::Sms);
+    app()->call([new SendScheduledMessage($message), 'handle']);
+
+    Http::assertSent(fn (Request $request): bool => $request['to'] === '+4512345678'
+        && $request['from'] === 'NordicStays'
+        && $request['text'] === "Hi Søren, welcome to {$message->booking->property->name}. See you soon!");
+});
+
+it('sends the rendered text to the guest’s number on WhatsApp', function () {
+    config(['services.whatsapp' => ['token' => 't', 'api_version' => 'v21.0', 'phone_number_id' => '10987', 'business_account_id' => '55501']]);
+    Http::fake(['graph.facebook.com/*' => Http::response(['messages' => [['id' => 'wamid.1']]])]);
+
+    $message = messageFor(GuestChannel::WhatsApp);
+    app()->call([new SendScheduledMessage($message), 'handle']);
+
+    Http::assertSent(fn (Request $request): bool => $request['to'] === '4512345678'
+        && $request['type'] === 'text'
+        && $request['text']['body'] === "Hi Søren, welcome to {$message->booking->property->name}. See you soon!");
+});`,
+      },
+      {
+        path: 'tests/Feature/NotificationSettingsTest.php',
+        code: String.raw`<?php
+
+use App\Models\Property;
+use App\Models\User;
+use App\Notifications\Channels\SmsChannel;
+
+it('saves how a host wants alerts, and uses it', function () {
+    $host = hostOf(Property::factory()->create());
+
+    $this->actingAs($host)
+        ->putJson('/api/v1/me/notifications', ['channels' => ['mail', 'sms'], 'phone' => '+4587654321'])
+        ->assertOk();
+
+    expect($host->fresh()->alertChannels())->toBe(['mail', SmsChannel::class]);
+});
+
+it('refuses SMS without a number', function () {
+    $this->actingAs(hostOf(Property::factory()->create()))
+        ->putJson('/api/v1/me/notifications', ['channels' => ['sms']])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('phone');
+});
+
+it('sends mail to a host who never chose', function () {
+    expect(User::factory()->create()->alertChannels())->toBe(['mail']);
+});`,
+      },
+      {
+        title: 'Older tests send the new required field',
+        text: ['The booking form now requires `contact_channel` (part 1). Three earlier test files post a booking without it, so they now send `\'contact_channel\' => \'email\'`; nothing else in them changes.'],
+        path: 'tests/Feature/CreateBookingTest.php',
+        code: String.raw`<?php
+
+use App\Enums\MembershipRole;
+use App\Models\Booking;
+use App\Models\Property;
+use App\Models\User;
+
+// The clock is frozen at 2027-06-01 for every test (tests/Pest.php).
+beforeEach(function () {
+    $this->property = Property::factory()->create();               // €150.00 a night, up to 4 guests
+    $this->host = hostOf($this->property);
+});
+
+function bookingInput(array $overrides = []): array
+{
+    return [
+        'check_in' => '2027-07-01', 'check_out' => '2027-07-04', 'guests' => 2,
+        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email', ...$overrides,
+    ];
+}
+
+it('creates a pending booking priced per night', function () {
+    $this->actingAs($this->host)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
+        ->assertCreated()
+        ->assertJsonPath('data.status', 'pending')
+        ->assertJsonPath('data.nights', 3)
+        ->assertJsonPath('data.total.amount', 45_000);
+});
+
+it('rejects invalid input', function (array $input, string $field) {
+    $this->actingAs($this->host)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput($input))
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors($field);
+})->with([
+    'check-out before check-in' => [['check_out' => '2027-06-30'], 'check_out'],
+    'in the past' => [['check_in' => '2027-05-30'], 'check_in'],
+    'too many guests' => [['guests' => 5], 'guests'],
+    'bad email' => [['guest_email' => 'not-an-email'], 'guest_email'],
+]);
+
+it('forbids users of another account, and cleaners', function (?MembershipRole $role) {
+    $user = $role ? hostOf($this->property, $role) : User::factory()->create();
+
+    $this->actingAs($user)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
+        ->assertForbidden();
+})->with(['another account' => [null], 'a cleaner' => [MembershipRole::Cleaner]]);
+
+it('refuses overlapping nights with 409', function () {
+    Booking::factory()->for($this->property)->forStay('2027-07-03', 2)->create();
+
+    $this->actingAs($this->host)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
+        ->assertConflict();
+});
+
+// Trap 1: green with no overlap check at all; red with the naive "<=" rule.
+it('allows a stay that starts on the day the previous one ends', function () {
+    Booking::factory()->for($this->property)->forStay('2027-06-28', 3)->create();   // leaves 2027-07-01
+
+    $this->actingAs($this->host)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
+        ->assertCreated();
+});
+
+// Trap 2: green with no overlap check at all; red when the rule forgets the status.
+it('ignores cancelled bookings', function () {
+    Booking::factory()->for($this->property)->forStay('2027-07-01', 3)->cancelled()->create();
+
+    $this->actingAs($this->host)
+        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
+        ->assertCreated();
+});`,
+      },
+      {
+        path: 'tests/Feature/PriceQuoterTest.php',
+        code: String.raw`<?php
+
+use App\Bookings\Stay;
+use App\Models\Property;
+use App\Money\Money;
+use App\Pricing\LineItem;
+use App\Pricing\PriceQuoter;
+
+beforeEach(function () {
+    $this->property = Property::factory()->create([
+        'nightly_rate_cents' => 15_000, 'cleaning_fee_cents' => 6_000, 'weekly_discount_bps' => 1_000, 'tax_rate_bps' => 1_000,
+    ]);
+    $this->host = hostOf($this->property);
+});
+
+it('gives the weekly discount from 7 nights, not before', function (string $checkOut, int $total) {
+    $this->getJson("/api/v1/properties/{$this->property->id}/quote?check_in=2027-07-01&check_out={$checkOut}")
+        ->assertOk()
+        ->assertJsonPath('total.amount', $total);
+})->with([
+    '6 nights' => ['2027-07-07', 105_600],      // (90000 + 6000) + 10% tax
+    '7 nights' => ['2027-07-08', 110_550],
+]);
+
+it('charges exactly what the price page showed', function () {
+    $shown = $this->getJson("/api/v1/properties/{$this->property->id}/quote?check_in=2027-07-01&check_out=2027-07-08")->json('total.amount');
+
+    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/bookings", [
+        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'guests' => 2,
+        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
+    ])->assertCreated()->assertJsonPath('data.total.amount', $shown);
+});
+
+it('builds a host’s custom offer with the same order and the same tax', function () {
+    $quote = app(PriceQuoter::class)->customOffer($this->property, Stay::fromDates('2027-07-01', '2027-07-08'), Money::of(13_000, 'EUR'), discountBps: 500);
+
+    expect(array_map(fn (LineItem $line): int => $line->amount->amount, $quote->lines))->toBe([91_000, -4_550, 6_000, 9_245])
+        ->and($quote->total()->amount)->toBe(101_695);               // no weekly discount on top of the host's own
+});
+
+it('prices a custom offer for the host over the API', function () {
+    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/offers", [
+        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'nightly_rate_cents' => 13_000, 'discount_bps' => 500,
+    ])->assertOk()->assertJsonPath('lines.1.amount', -4_550)->assertJsonPath('total.amount', 101_695);
+});
+
+it('stores every line with the booking', function () {
+    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/bookings", [
+        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'guests' => 2,
+        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
+    ]);
+
+    expect($this->property->bookings()->sole()->lineItems()->orderBy('id')->pluck('amount_cents')->all())->toBe([105_000, -10_500, 6_000, 10_050]);
+});`,
+      },
+      {
+        path: 'tests/Feature/IcalSyncTest.php',
+        code: String.raw`<?php
+
+use App\Channels\Ical\IcalImporter;
+use App\Enums\Channel;
+use App\Models\ExternalBlock;
+use App\Models\IcalFeed;
+use App\Models\Property;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Http;
+
+function ics(string ...$events): string
+{
+    return "BEGIN:VCALENDAR\r\n" . implode('', $events) . "END:VCALENDAR\r\n";
+}
+
+function vevent(string $uid, string $start, string $end, string $summary = 'Reserved'): string
+{
+    return "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{$start}\r\nDTEND;VALUE=DATE:{$end}\r\nUID:{$uid}\r\nSUMMARY:{$summary}\r\nEND:VEVENT\r\n";
+}
+
+beforeEach(function () {
+    $this->property = Property::factory()->create();
+    $this->airbnb = IcalFeed::forceCreate(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'url' => 'https://airbnb.test/1.ics']);
+    $this->bookingCom = IcalFeed::forceCreate(['property_id' => $this->property->id, 'source' => Channel::BookingCom, 'url' => 'https://booking.test/1.ics']);
+});
+
+it('saves each event once, by UID, however often it syncs', function () {
+    Http::fake(['airbnb.test/*' => Http::response(ics(vevent('a1', '20270710', '20270713'), vevent('a2', '20270801', '20270804', 'Airbnb (Not available)')))]);
+
+    app(IcalImporter::class)->sync($this->airbnb);
+    app(IcalImporter::class)->sync($this->airbnb);
+
+    expect(ExternalBlock::orderBy('uid')->pluck('kind', 'uid')->all())->toBe(['a1' => 'reservation', 'a2' => 'blocked']);
+});
+
+it('removes a cancelled event, and never touches another channel’s blocks', function () {
+    Http::fake([
+        'booking.test/*' => Http::response(ics(vevent('b1', '20270720', '20270722', 'CLOSED - Not available'))),
+        'airbnb.test/*' => Http::sequence()
+            ->push(ics(vevent('a1', '20270710', '20270713'), vevent('a2', '20270801', '20270804')))
+            ->push(ics(vevent('a1', '20270710', '20270713'))),                   // a2 was cancelled on Airbnb
+    ]);
+
+    app(IcalImporter::class)->sync($this->bookingCom);
+    app(IcalImporter::class)->sync($this->airbnb);
+    app(IcalImporter::class)->sync($this->airbnb);
+
+    expect(ExternalBlock::orderBy('uid')->pluck('uid')->all())->toBe(['a1', 'b1']);
+});
+
+it('keeps every block when the channel fails', function () {
+    ExternalBlock::create(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'uid' => 'a1', 'kind' => 'reservation', 'starts_on' => '2027-07-10', 'ends_on' => '2027-07-13']);
+    Http::fake(['airbnb.test/*' => Http::response('Service Unavailable', 503)]);
+
+    expect(fn () => app(IcalImporter::class)->sync($this->airbnb))->toThrow(RequestException::class)
+        ->and(ExternalBlock::count())->toBe(1);                                  // the incident: nothing deleted
+});
+
+it('refuses a direct booking over a channel block', function () {
+    ExternalBlock::create(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'uid' => 'a1', 'kind' => 'reservation', 'starts_on' => '2027-07-10', 'ends_on' => '2027-07-13']);
+
+    $this->actingAs(hostOf($this->property))->postJson("/api/v1/properties/{$this->property->id}/bookings", [
+        'check_in' => '2027-07-12', 'check_out' => '2027-07-15', 'guests' => 2,
+        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
+    ])->assertConflict();
+});`,
+      },
+    ],
+  },
+  followups: [
+    {
+      id: 'whatsapp-templates',
+      title: 'Follow-up, before WhatsApp goes live: Meta decides what a business may send',
+      text: ['SMS has been live since Tuesday evening. Before switching WhatsApp on for guests, Karim sent tomorrow’s arrival message to his own phone.'],
+      incident: {
+        channel: '#dev',
+        when: 'Wednesday 10:15',
+        messages: [
+          ['Karim · developer', 'WhatsApp isn’t going live today. I sent an arrival message to my own number and Meta answered **400**, error **131047**: *“Re-engagement message: more than 24 hours have passed since the recipient last replied.”*'],
+          ['Lina · product', 'But a guest has never written to us on WhatsApp before the arrival message. That would be every message we send.'],
+          ['Karim · developer', 'Yes. A business may only **start** a WhatsApp conversation with a template Meta has approved. Free text is for answering within 24 hours.'],
+        ],
+      },
+      sections: [
+        {
+          title: 'The broken code',
+          blocks: [
+            {
+              text: ['Part 5’s channel sends the rendered text, exactly as the SMS channel does. For SMS that is the whole job. On WhatsApp it is only allowed inside a conversation the guest started:'],
+              path: 'app/Notifications/Channels/WhatsAppChannel.php (before)',
+              broken: true,
+              fragment: true,
+              code: String.raw`                'type' => 'text',                                             // free text: refused unless the guest wrote to us in the last 24 hours
+                'text' => ['body' => $notification->toWhatsApp($notifiable)],`,
+            },
+          ],
+        },
+        {
+          title: 'The fix: every host template becomes a WhatsApp template',
+          text: [
+            'Unlike an SMS provider, WhatsApp decides what a business may send, and its rules shape the design more than the code does:',
+          ],
+          blocks: [
         {
           table: [
             ['WhatsApp’s rule', 'What it means here'],
@@ -594,7 +1284,7 @@ class SmsChannel
         },
         {
           title: 'The template remembers its WhatsApp twin',
-          path: 'database/migrations/2026_04_14_000002_add_whatsapp_to_message_templates_table.php',
+          path: 'database/migrations/2025_04_15_000002_add_whatsapp_to_message_templates_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -607,7 +1297,7 @@ return new class extends Migration
     {
         Schema::table('message_templates', function (Blueprint $table) {
             $table->string('whatsapp_name')->nullable();                  // the name Meta knows it by, e.g. nordic_812
-            $table->string('whatsapp_status')->nullable();                // null: not submitted · pending · approved · rejected
+            $table->string('whatsapp_status')->nullable();                // Meta's own word, stored as it arrives: null (not submitted) · pending · approved · rejected · …
         });
     }
 };`,
@@ -1064,235 +1754,21 @@ class GuestMessage extends Notification
 }`,
           after: ['Adding WhatsApp took a channel class and a `toWhatsApp()` method, as the Bridge promises. What made it bigger than SMS is not the code but the provider: WhatsApp approves the words before it delivers them.'],
         },
-        {
-          title: 'Configuration',
-          text: ['Both channels read their settings from `config/services.php`:'],
-          path: 'config/services.php',
-          code: String.raw`<?php
-
-// Credentials for the services Nordic Stays talks to. Values come from .env, never from code.
-return [
-
-    'stripe' => [
-        'secret' => env('STRIPE_SECRET'),
-        'version' => env('STRIPE_API_VERSION'),              // the API version your Stripe account is pinned to
-        'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),     // checks that a webhook really comes from Stripe
-    ],
-
-    'airbnb' => [
-        'base_url' => env('AIRBNB_BASE_URL'),
-        'token_url' => env('AIRBNB_TOKEN_URL'),
-        'client_id' => env('AIRBNB_CLIENT_ID'),
-        'client_secret' => env('AIRBNB_CLIENT_SECRET'),
-        'webhook_secret' => env('AIRBNB_WEBHOOK_SECRET'),
-        'requests_per_minute' => env('AIRBNB_REQUESTS_PER_MINUTE', 60),   // a little under the partner's published limit
-    ],
-
-    'booking_com' => [
-        'base_url' => env('BOOKING_COM_BASE_URL'),
-        'username' => env('BOOKING_COM_USERNAME'),
-        'password' => env('BOOKING_COM_PASSWORD'),
-        'webhook_secret' => env('BOOKING_COM_WEBHOOK_SECRET'),
-        'requests_per_minute' => env('BOOKING_COM_REQUESTS_PER_MINUTE', 60),
-    ],
-
-    'sms' => [
-        'url' => env('SMS_API_URL'),                          // your SMS provider's "send message" endpoint
-        'token' => env('SMS_API_TOKEN'),
-        'from' => env('SMS_FROM', 'NordicStays'),             // the sender name guests see
-    ],
-
-    'whatsapp' => [
-        'token' => env('WHATSAPP_TOKEN'),
-        'api_version' => env('WHATSAPP_API_VERSION', 'v21.0'),
-        'phone_number_id' => env('WHATSAPP_PHONE_NUMBER_ID'),   // the business number, from Meta's dashboard
-        'business_account_id' => env('WHATSAPP_BUSINESS_ACCOUNT_ID'),   // where templates are submitted and approved
-    ],
-
-];`,
-        },
-        {
-          text: ['The values come from your SMS provider’s dashboard and from Meta’s WhatsApp Business dashboard:'],
-          path: '.env (add these lines)',
-          lang: 'env',
-          fragment: true,
-          code: String.raw`SMS_API_URL=https://api.your-sms-provider.example/v1/messages
-SMS_API_TOKEN=
-SMS_FROM=NordicStays
-WHATSAPP_TOKEN=
-WHATSAPP_API_VERSION=v21.0
-WHATSAPP_PHONE_NUMBER_ID=
-WHATSAPP_BUSINESS_ACCOUNT_ID=`,
+            {
+              title: 'The templates hosts already have',
+              text: ['New templates are submitted when they are saved. The ones written before today are submitted once, by hand; a template Meta refuses (one that starts with a variable, say) is marked rejected and keeps going out by email:'],
+              path: 'tinker (production, once)',
+              lang: 'shell',
+              code: String.raw`> MessageTemplate::whereNull('whatsapp_name')->lazyById()->each(fn (MessageTemplate $t) => SyncWhatsAppTemplate::dispatch($t));`,
+            },
+          ],
         },
       ],
-    },
-  ],
-  reveal: {
-    names: ['Bridge'],
-    rules: [['Bridge', 'When something varies in two directions, keep each direction in its own set of classes and connect them through one interface, so either side can grow without the other.']],
-    drawing: {
-      bad: [
-        ...messages.map((label, i) => ['b', 8, rows[i], 84, 32, label, 'n']),
-        ...channels.map((label, i) => ['b', 208, rows[i], 84, 32, label, 'n']),
-        ...rows.flatMap(from => rows.map(to => ['a', 92, from + 16, 206, to + 16, '', 'x'])),
-      ],
-      good: [
-        ['b', 4, 8, 96, 150, '', 'i'],
-        ['b', 200, 8, 96, 150, '', 'i'],
-        ...messages.map((label, i) => ['b', 12, rows[i], 80, 32, label, 'n']),
-        ...channels.map((label, i) => ['b', 208, rows[i], 80, 32, label, 'v2']),
-        ['a', 100, 83, 198, 83, '', 'k'],
-        ['t', 150, 75, 'send()', 'kv', 'middle'],
-      ],
-      badCaption: 'Every message carries code for every channel: 3 × 3 = 9 places that send.',
-      goodCaption: 'Messages say what; channels deliver. They meet in one place, send(): 3 + 3 classes.',
-    },
-    points: [
-      'One side is **what is said**: `GuestMessage`, `BookingCancelledNotice`, `OverbookingDetected`. The other is **how it’s delivered**: mail, SMS, WhatsApp.',
-      'A new message works on every channel at once. A new channel (push notifications, say) is one class, plus one `toX()` method on the messages that should use it.',
-      'Laravel built the bridge; your part is to keep the sides apart: no HTTP calls inside a message, no wording inside a channel.',
-    ],
-    whenNot: [
-      'One message, one way of delivering it: a plain Mailable is simpler.',
-      'Two sides that don’t really vary on their own. The test: can every item on one side work with every item on the other?',
-    ],
-  },
-  afterReveal: [
-    {
-      title: 'Hosts choose too',
-      text: ['Hosts are users, so their choice lives on their own row, and the overbooking alert reads it. The same SMS channel delivers it; only the message is different.'],
-      blocks: [
-        {
-          text: ['Two columns on `users`:'],
-          path: 'database/migrations/2026_04_15_000001_add_notification_settings_to_users_table.php',
-          code: String.raw`<?php
-
-use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
-
-return new class extends Migration
-{
-    public function up(): void
-    {
-        Schema::table('users', function (Blueprint $table) {
-            $table->string('phone')->nullable();                           // E.164
-            $table->json('notification_channels')->nullable();            // e.g. ["mail", "sms"]; null = mail only
-        });
-    }
-};`,
-        },
-        {
-          text: ['The user casts the list, and tells `SmsChannel` where to send:'],
-          path: 'app/Models/User.php',
-          code: String.raw`<?php
-
-namespace App\Models;
-
-use App\Enums\MembershipRole;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Foundation\Auth\User as Authenticatable;
-use Illuminate\Notifications\Notifiable;
-use Illuminate\Notifications\Notification;
-use Laravel\Sanctum\HasApiTokens;
-
-class User extends Authenticatable
-{
-    use HasApiTokens, HasFactory, Notifiable;
-
-    protected $fillable = ['name', 'email', 'password'];
-
-    protected $hidden = ['password', 'remember_token'];
-
-    protected function casts(): array
-    {
-        return ['email_verified_at' => 'datetime', 'password' => 'hashed', 'notification_channels' => 'array'];
-    }
-
-    public function accounts(): BelongsToMany
-    {
-        return $this->belongsToMany(Account::class, 'memberships')
-            ->using(Membership::class)
-            ->withPivot('role')
-            ->withTimestamps();
-    }
-
-    public function currentAccount(): BelongsTo
-    {
-        return $this->belongsTo(Account::class, 'current_account_id');
-    }
-
-    /** The user's role in an account, or null when they are not a member. */
-    public function roleIn(int $accountId): ?MembershipRole
-    {
-        return $this->accounts->firstWhere('id', $accountId)?->pivot->role;
-    }
-
-    /** The number SmsChannel sends to: $notifiable->routeNotificationFor('sms') calls this. */
-    public function routeNotificationForSms(Notification $notification): ?string
-    {
-        return $this->phone;
-    }
-}`,
-          after: ['For a user, Laravel turns `routeNotificationFor(\'sms\')` into a call to `routeNotificationForSms()`.'],
-        },
-        {
-          text: ['The overbooking alert from scene 18 reads the host’s choice in `via()`, and gets a short SMS version:'],
-          path: 'app/Notifications/OverbookingDetected.php',
-          code: String.raw`<?php
-
-namespace App\Notifications;
-
-use App\Models\Overbooking;
-use App\Notifications\Channels\SmsChannel;
-use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
-use Illuminate\Notifications\Messages\MailMessage;
-use Illuminate\Notifications\Notification;
-
-class OverbookingDetected extends Notification implements ShouldQueue
-{
-    use Queueable;
-
-    public function __construct(public Overbooking $overbooking)
-    {
-    }
-
-    /** @return list<string> */
-    public function via(object $notifiable): array
-    {
-        $allowed = ['mail' => 'mail', 'sms' => SmsChannel::class];            // what a host can choose for this alert
-
-        return array_values(array_intersect_key($allowed, array_flip($notifiable->notification_channels ?? ['mail'])));
-    }
-
-    public function toMail(object $notifiable): MailMessage
-    {
-        $later = $this->overbooking->booking;
-        $earlier = $this->overbooking->conflictingBooking;
-
-        return (new MailMessage())
-            ->error()
-            ->subject("Overbooking at {$later->property->name}")
-            ->line("{$later->guest_name} ({$later->channel?->value}) and {$earlier->guest_name} ({$earlier->channel?->value}) are both booked for nights between {$later->check_in->toDateString()} and {$later->check_out->toDateString()}.")
-            ->line('The earlier booking keeps the property. Please contact the later guest about another property or a cancellation through their channel.');
-    }
-
-    public function toSms(object $notifiable): string
-    {
-        return "Overbooking at {$this->overbooking->booking->property->name}. Details in your email and the app.";
-    }
-}`,
-        },
-      ],
-    },
-  ],
-  tests: {
-    summary: 'The incident, each channel chosen, and what SMS and WhatsApp receive',
-    blocks: [
-      {
+      tests: {
+        summary: 'Email until Meta approves, the approved template with its values in order, and what is submitted',
+        blocks: [
+          {
+            text: ['The file from above, complete: `messageFor()` now gives the template its WhatsApp twin, the WhatsApp test expects a template instead of text, and three tests are new.'],
         path: 'tests/Feature/GuestChannelsTest.php',
         code: String.raw`<?php
 
@@ -1402,208 +1878,10 @@ it('refuses a template that starts or ends with a variable', function (string $b
     'ends with one' => ['Welcome to {property_name}'],
     'ends with one and a full stop' => ['Welcome to {property_name}.'],
 ]);`,
+          },
+        ],
       },
-      {
-        title: 'Older tests send the new required field',
-        text: ['The booking form now requires `contact_channel` (part 1). Three earlier test files post a booking without it, so they now send `\'contact_channel\' => \'email\'`; nothing else in them changes.'],
-        path: 'tests/Feature/CreateBookingTest.php',
-        code: String.raw`<?php
-
-use App\Enums\MembershipRole;
-use App\Models\Booking;
-use App\Models\Property;
-use App\Models\User;
-
-// The clock is frozen at 2027-06-01 for every test (tests/Pest.php).
-beforeEach(function () {
-    $this->property = Property::factory()->create();               // €150.00 a night, up to 4 guests
-    $this->host = hostOf($this->property);
-});
-
-function bookingInput(array $overrides = []): array
-{
-    return [
-        'check_in' => '2027-07-01', 'check_out' => '2027-07-04', 'guests' => 2,
-        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email', ...$overrides,
-    ];
-}
-
-it('creates a pending booking priced per night', function () {
-    $this->actingAs($this->host)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
-        ->assertCreated()
-        ->assertJsonPath('data.status', 'pending')
-        ->assertJsonPath('data.nights', 3)
-        ->assertJsonPath('data.total.amount', 45_000);
-});
-
-it('rejects invalid input', function (array $input, string $field) {
-    $this->actingAs($this->host)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput($input))
-        ->assertUnprocessable()
-        ->assertJsonValidationErrors($field);
-})->with([
-    'check-out before check-in' => [['check_out' => '2027-06-30'], 'check_out'],
-    'in the past' => [['check_in' => '2027-05-30'], 'check_in'],
-    'too many guests' => [['guests' => 5], 'guests'],
-    'bad email' => [['guest_email' => 'not-an-email'], 'guest_email'],
-]);
-
-it('forbids users of another account, and cleaners', function (?MembershipRole $role) {
-    $user = $role ? hostOf($this->property, $role) : User::factory()->create();
-
-    $this->actingAs($user)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
-        ->assertForbidden();
-})->with(['another account' => [null], 'a cleaner' => [MembershipRole::Cleaner]]);
-
-it('refuses overlapping nights with 409', function () {
-    Booking::factory()->for($this->property)->forStay('2027-07-03', 2)->create();
-
-    $this->actingAs($this->host)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
-        ->assertConflict();
-});
-
-// Trap 1: green with no overlap check at all; red with the naive "<=" rule.
-it('allows a stay that starts on the day the previous one ends', function () {
-    Booking::factory()->for($this->property)->forStay('2027-06-28', 3)->create();   // leaves 2027-07-01
-
-    $this->actingAs($this->host)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
-        ->assertCreated();
-});
-
-// Trap 2: green with no overlap check at all; red when the rule forgets the status.
-it('ignores cancelled bookings', function () {
-    Booking::factory()->for($this->property)->forStay('2027-07-01', 3)->cancelled()->create();
-
-    $this->actingAs($this->host)
-        ->postJson("/api/v1/properties/{$this->property->id}/bookings", bookingInput())
-        ->assertCreated();
-});`,
-      },
-      {
-        path: 'tests/Feature/PriceQuoterTest.php',
-        code: String.raw`<?php
-
-use App\Bookings\Stay;
-use App\Models\Property;
-use App\Money\Money;
-use App\Pricing\LineItem;
-use App\Pricing\PriceQuoter;
-
-beforeEach(function () {
-    $this->property = Property::factory()->create([
-        'nightly_rate_cents' => 15_000, 'cleaning_fee_cents' => 6_000, 'weekly_discount_bps' => 1_000, 'tax_rate_bps' => 1_000,
-    ]);
-    $this->host = hostOf($this->property);
-});
-
-it('gives the weekly discount from 7 nights, not before', function (string $checkOut, int $total) {
-    $this->getJson("/api/v1/properties/{$this->property->id}/quote?check_in=2027-07-01&check_out={$checkOut}")
-        ->assertOk()
-        ->assertJsonPath('total.amount', $total);
-})->with([
-    '6 nights' => ['2027-07-07', 105_600],      // (90000 + 6000) + 10% tax
-    '7 nights' => ['2027-07-08', 110_550],
-]);
-
-it('charges exactly what the price page showed', function () {
-    $shown = $this->getJson("/api/v1/properties/{$this->property->id}/quote?check_in=2027-07-01&check_out=2027-07-08")->json('total.amount');
-
-    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/bookings", [
-        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'guests' => 2,
-        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
-    ])->assertCreated()->assertJsonPath('data.total.amount', $shown);
-});
-
-it('builds a host’s custom offer with the same order and the same tax', function () {
-    $quote = app(PriceQuoter::class)->customOffer($this->property, Stay::fromDates('2027-07-01', '2027-07-08'), Money::of(13_000, 'EUR'), discountBps: 500);
-
-    expect(array_map(fn (LineItem $line): int => $line->amount->amount, $quote->lines))->toBe([91_000, -4_550, 6_000, 9_245])
-        ->and($quote->total()->amount)->toBe(101_695);               // no weekly discount on top of the host's own
-});
-
-it('stores every line with the booking', function () {
-    $this->actingAs($this->host)->postJson("/api/v1/properties/{$this->property->id}/bookings", [
-        'check_in' => '2027-07-01', 'check_out' => '2027-07-08', 'guests' => 2,
-        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
-    ]);
-
-    expect($this->property->bookings()->sole()->lineItems()->orderBy('id')->pluck('amount_cents')->all())->toBe([105_000, -10_500, 6_000, 10_050]);
-});`,
-      },
-      {
-        path: 'tests/Feature/IcalSyncTest.php',
-        code: String.raw`<?php
-
-use App\Channels\Ical\IcalImporter;
-use App\Enums\Channel;
-use App\Models\ExternalBlock;
-use App\Models\IcalFeed;
-use App\Models\Property;
-use Illuminate\Http\Client\RequestException;
-use Illuminate\Support\Facades\Http;
-
-function ics(string ...$events): string
-{
-    return "BEGIN:VCALENDAR\r\n" . implode('', $events) . "END:VCALENDAR\r\n";
-}
-
-function vevent(string $uid, string $start, string $end, string $summary = 'Reserved'): string
-{
-    return "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{$start}\r\nDTEND;VALUE=DATE:{$end}\r\nUID:{$uid}\r\nSUMMARY:{$summary}\r\nEND:VEVENT\r\n";
-}
-
-beforeEach(function () {
-    $this->property = Property::factory()->create();
-    $this->airbnb = IcalFeed::forceCreate(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'url' => 'https://airbnb.test/1.ics']);
-    $this->bookingCom = IcalFeed::forceCreate(['property_id' => $this->property->id, 'source' => Channel::BookingCom, 'url' => 'https://booking.test/1.ics']);
-});
-
-it('saves each event once, by UID, however often it syncs', function () {
-    Http::fake(['airbnb.test/*' => Http::response(ics(vevent('a1', '20270710', '20270713'), vevent('a2', '20270801', '20270804', 'Airbnb (Not available)')))]);
-
-    app(IcalImporter::class)->sync($this->airbnb);
-    app(IcalImporter::class)->sync($this->airbnb);
-
-    expect(ExternalBlock::orderBy('uid')->pluck('kind', 'uid')->all())->toBe(['a1' => 'reservation', 'a2' => 'blocked']);
-});
-
-it('removes a cancelled event, and never touches another channel’s blocks', function () {
-    Http::fake([
-        'booking.test/*' => Http::response(ics(vevent('b1', '20270720', '20270722', 'CLOSED - Not available'))),
-        'airbnb.test/*' => Http::sequence()
-            ->push(ics(vevent('a1', '20270710', '20270713'), vevent('a2', '20270801', '20270804')))
-            ->push(ics(vevent('a1', '20270710', '20270713'))),                   // a2 was cancelled on Airbnb
-    ]);
-
-    app(IcalImporter::class)->sync($this->bookingCom);
-    app(IcalImporter::class)->sync($this->airbnb);
-    app(IcalImporter::class)->sync($this->airbnb);
-
-    expect(ExternalBlock::orderBy('uid')->pluck('uid')->all())->toBe(['a1', 'b1']);
-});
-
-it('keeps every block when the channel fails', function () {
-    ExternalBlock::create(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'uid' => 'a1', 'kind' => 'reservation', 'starts_on' => '2027-07-10', 'ends_on' => '2027-07-13']);
-    Http::fake(['airbnb.test/*' => Http::response('Service Unavailable', 503)]);
-
-    expect(fn () => app(IcalImporter::class)->sync($this->airbnb))->toThrow(RequestException::class)
-        ->and(ExternalBlock::count())->toBe(1);                                  // the incident: nothing deleted
-});
-
-it('refuses a direct booking over a channel block', function () {
-    ExternalBlock::create(['property_id' => $this->property->id, 'source' => Channel::Airbnb, 'uid' => 'a1', 'kind' => 'reservation', 'starts_on' => '2027-07-10', 'ends_on' => '2027-07-13']);
-
-    $this->actingAs(hostOf($this->property))->postJson("/api/v1/properties/{$this->property->id}/bookings", [
-        'check_in' => '2027-07-12', 'check_out' => '2027-07-15', 'guests' => 2,
-        'guest_name' => 'Mona Adel', 'guest_email' => 'mona@example.com', 'contact_channel' => 'email',
-    ])->assertConflict();
-});`,
-      },
-    ],
-  },
+    },
+  ],
   next: 'Day 4 is done: accounts and roles, send times, messages sent once and stopped on cancellation, date changes that undo themselves, safe variables and every channel. Day 5 starts on Wednesday, when a cleaner walks in while the guests are still asleep.',
 };

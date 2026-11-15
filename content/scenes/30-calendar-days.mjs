@@ -20,11 +20,10 @@ export default {
           path: 'app/Jobs/PushAvailability.php (the push, as scene 29 left it)',
           broken: true,
           fragment: true,
-          code: String.raw`foreach ($runs->for($property, now()->startOfDay(), self::DAYS) as $run) {
-    $run['open']
-        ? $api->openDates($this->listing, $run['nights'], $property->min_nights)   // the bug: one number for all 365 nights
-        : $api->closeDates($this->listing, $run['nights']);
-}`,
+          code: String.raw`$calendar = array_map(
+    fn (array $run): array => [...$run, 'minNights' => $property->min_nights],   // the bug: one number for all 365 nights
+    $runs->for($property, now()->startOfDay(), self::DAYS),
+);`,
           after: [
             'Before scene 29 the wrong number only stopped our own booking form. Now it reaches Airbnb and Booking.com, which enforce it for us. That was the point of scene 29, and it is why a setting meant for one week closed short stays all year.',
             'Hosts don’t think in "the property’s minimum". They think in dates: 2 nights in summer, 5 over Christmas, 7 in the school holidays. The data model has to say the same.',
@@ -44,7 +43,7 @@ export default {
       title: 'The fix, part 1: the table and the model',
       blocks: [
         {
-          path: 'database/migrations/2026_04_22_000001_create_calendar_days_table.php',
+          path: 'database/migrations/2025_10_10_000002_create_calendar_days_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -292,9 +291,11 @@ use App\Http\Controllers\CalendarRulesController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StayRulesController;
 use App\Http\Controllers\StripeWebhookController;
@@ -309,6 +310,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
     Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property');
@@ -325,6 +327,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -399,7 +403,7 @@ final class AvailabilityRuns
         return $runs;
     }
 }`,
-          after: ['One more indexed query per push, and one more API call per run where the minimum changes: Hanne’s year is now three open runs (before, during and after Christmas) instead of one.'],
+          after: ['One more indexed query per push, and one more date range in the request where the minimum changes: Hanne’s year is now three open runs (before, during and after Christmas) instead of one, still sent in one request.'],
         },
         {
           path: 'app/Jobs/PushAvailability.php',
@@ -465,14 +469,9 @@ class PushAvailability implements ShouldQueue, ShouldBeUniqueUntilProcessing
     public function handle(ChannelManager $channels, AvailabilityRuns $runs): void
     {
         $api = $channels->for($this->listing->channel)->api();
-        $property = $this->listing->property;                           // read when the job runs: the newest rules
 
         try {
-            foreach ($runs->for($property, now()->startOfDay(), self::DAYS) as $run) {
-                $run['open']
-                    ? $api->openDates($this->listing, $run['nights'], $run['minNights'])   // each run's own minimum
-                    : $api->closeDates($this->listing, $run['nights']);
-            }
+            $api->updateCalendar($this->listing, $runs->for($this->listing->property, now()->startOfDay(), self::DAYS));   // each run with its own minimum
         } catch (ChannelRateLimited $e) {
             $this->release($e->retryAfter);                             // scene 16
             return;
@@ -560,10 +559,11 @@ it('pushes each run with its own minimum', function () {
 
     (new PushAvailability($listing))->handle(app(ChannelManager::class), app(AvailabilityRuns::class));
 
-    $sent = Http::recorded()->map(fn (array $pair): string => $pair[0]->body());
-    expect($sent)->toHaveCount(3)                                                  // before, during and after Christmas
-        ->and($sent->filter(fn (string $xml): bool => str_contains($xml, 'from="2027-12-19" to="2027-12-31"><closed>0</closed><min_stay_arrival>5<')))->toHaveCount(1)
-        ->and($sent->filter(fn (string $xml): bool => str_contains($xml, '<min_stay_arrival>2<')))->toHaveCount(2);
+    Http::assertSentCount(1);                                                      // the whole year, one request
+    $xml = Http::recorded()->first()[0]->body();
+    expect(substr_count($xml, '<date '))->toBe(3)                                  // before, during and after Christmas
+        ->and(substr_count($xml, 'from="2027-12-19" to="2027-12-31"><closed>0</closed><min_stay_arrival>5<'))->toBe(1)
+        ->and(substr_count($xml, '<min_stay_arrival>2<'))->toBe(2);
 });
 
 it('removes the rule when the host sends null', function () {
@@ -590,7 +590,7 @@ it('refuses another account’s property', function () {
         ->assertForbidden();                                                        // the policy, as for every property route (scene 28)
 });`,
         after: [
-          'Mutations: push `$property->min_nights` for every run again and the second test fails (one run instead of three). Use `whereDate()` and every test still passes, which is why the query plan matters and not only the result: `EXPLAIN` shows the unique index unused.',
+          'Mutations: push `$property->min_nights` for every run again and the second test fails: no range carries a minimum of 5. Use `whereDate()` and every test still passes, which is why the query plan matters and not only the result: `EXPLAIN` shows the unique index unused.',
         ],
       },
       {

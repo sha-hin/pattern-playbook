@@ -17,7 +17,7 @@ export default {
       text: ['Hosts can now set a minimum number of nights per property, in the property settings:'],
       blocks: [
         {
-          path: 'database/migrations/2026_04_21_000001_add_min_nights_to_properties_table.php',
+          path: 'database/migrations/2025_10_10_000001_add_min_nights_to_properties_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -120,9 +120,11 @@ use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StayRulesController;
 use App\Http\Controllers\StripeWebhookController;
@@ -137,6 +139,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
 
@@ -152,6 +155,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -173,7 +178,11 @@ Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   
           lang: 'xml',
           code: String.raw`<request>
     <hotel_id>8812345</hotel_id>
+    <date from="2027-06-01" to="2027-07-07"><closed>0</closed></date>
+    <date from="2027-07-08" to="2027-07-08"><closed>1</closed></date>
     <date from="2027-07-09" to="2027-07-11"><closed>0</closed></date>   <!-- open, and nothing else -->
+    <date from="2027-07-12" to="2027-07-15"><closed>1</closed></date>
+    <!-- … every run of the next 12 months -->
 </request>`,
           after: [
             'There are three doors a booking can come through: our booking form, our date-change page (scene 23), and the channels. The rule guarded one of them.',
@@ -351,7 +360,7 @@ class ChangeDatesController extends Controller
     {
       title: 'The fix, part 2: every open night carries the minimum to the channels',
       text: [
-        'Both channels accept a minimum stay together with availability: Airbnb as `min_nights` on a calendar range, Booking.com as `<min_stay_arrival>` on a date range. So "open" becomes "open, for stays of at least N nights", and the interface says so. A closed night needs no minimum.',
+        'Both channels accept a minimum stay together with availability: Airbnb as `min_nights` on a calendar operation, Booking.com as `<min_stay_arrival>` on a date range. So an open run becomes "open, for stays of at least N nights", and the interface says so. A closed night needs no minimum.',
       ],
       blocks: [
         {
@@ -366,16 +375,19 @@ use Carbon\CarbonImmutable;
 
 interface ChannelApi
 {
-    /** Make these nights unbookable on the channel. Throws ChannelRequestFailed when the channel refuses. */
-    public function closeDates(ChannelListing $listing, Stay $nights): void;
-
-    /** Make these nights bookable, for stays of at least $minNights nights. */
-    public function openDates(ChannelListing $listing, Stay $nights, int $minNights): void;
+    /**
+     * Send the listing's calendar as it is now, in one request: every run of nights, open or closed,
+     * and for an open run the shortest stay that may arrive on its nights (ignored when closed).
+     * Throws ChannelRequestFailed when the channel refuses.
+     *
+     * @param  non-empty-list<array{nights: Stay, open: bool, minNights: int}>  $runs
+     */
+    public function updateCalendar(ChannelListing $listing, array $runs): void;
 
     /** @return iterable<ChannelReservation> every reservation of the listing modified since $since */
     public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable;
 }`,
-          after: ['PHP refuses to load a class that implements the interface with the old signature, so no adapter can be forgotten. The three that implement it change below.'],
+          after: ['The method stays the same; each run carries one more value. Both adapters send it, below. The rate limiter from scene 16 only passes the runs on, so it doesn’t change, and neither does its test.'],
         },
         {
           path: 'app/Channels/Airbnb/AirbnbApi.php',
@@ -383,7 +395,6 @@ interface ChannelApi
 
 namespace App\Channels\Airbnb;
 
-use App\Bookings\Stay;
 use App\Channels\ChannelApi;
 use App\Channels\ChannelRequestFailed;
 use App\Enums\Channel;
@@ -399,28 +410,21 @@ final readonly class AirbnbApi implements ChannelApi
     ) {
     }
 
-    public function closeDates(ChannelListing $listing, Stay $nights): void
+    public function updateCalendar(ChannelListing $listing, array $runs): void
     {
-        $this->setAvailability($listing, $nights, ['availability' => 'unavailable']);
-    }
+        $operations = array_map(fn (array $run): array => [
+            'start_date' => $run['nights']->checkIn->toDateString(),
+            'end_date' => $run['nights']->checkOut->subDay()->toDateString(),   // Airbnb counts nights inclusively
+            ...($run['open']
+                ? ['availability' => 'available', 'min_nights' => $run['minNights']]
+                : ['availability' => 'unavailable']),
+        ], $runs);
 
-    public function openDates(ChannelListing $listing, Stay $nights, int $minNights): void
-    {
-        $this->setAvailability($listing, $nights, ['availability' => 'available', 'min_nights' => $minNights]);
-    }
-
-    /** @param array<string, string|int> $fields */
-    private function setAvailability(ChannelListing $listing, Stay $nights, array $fields): void
-    {
         $response = Http::withToken($this->tokens->for($listing))
             ->timeout(10)
             ->retry([200, 600], when: ChannelRequestFailed::worthRetrying(...), throw: false)   // two more tries, 200 and 600 ms apart
             ->acceptJson()
-            ->put("{$this->baseUrl}/calendars/{$listing->external_listing_id}", [
-                'start_date' => $nights->checkIn->toDateString(),
-                'end_date' => $nights->checkOut->subDay()->toDateString(),   // Airbnb counts nights inclusively
-                ...$fields,
-            ]);
+            ->put("{$this->baseUrl}/calendars/{$listing->external_listing_id}", ['operations' => $operations]);
 
         if ($response->failed()) {
             throw ChannelRequestFailed::from(Channel::Airbnb, $response);  // never a silent 401 again
@@ -459,7 +463,6 @@ final readonly class AirbnbApi implements ChannelApi
 
 namespace App\Channels\BookingCom;
 
-use App\Bookings\Stay;
 use App\Channels\ChannelApi;
 use App\Channels\ChannelRequestFailed;
 use App\Enums\Channel;
@@ -476,24 +479,21 @@ final readonly class BookingComApi implements ChannelApi
     ) {
     }
 
-    public function closeDates(ChannelListing $listing, Stay $nights): void
+    public function updateCalendar(ChannelListing $listing, array $runs): void
     {
-        $this->send($listing, $nights, '<closed>1</closed>');
-    }
+        $dates = array_map(fn (array $run): string => sprintf(
+            '<date from="%s" to="%s">%s</date>',
+            $run['nights']->checkIn->toDateString(),
+            $run['nights']->checkOut->subDay()->toDateString(),                  // the last night, inclusive
+            $run['open']
+                ? sprintf('<closed>0</closed><min_stay_arrival>%d</min_stay_arrival>', $run['minNights'])   // %d: only digits reach the XML
+                : '<closed>1</closed>',
+        ), $runs);
 
-    public function openDates(ChannelListing $listing, Stay $nights, int $minNights): void
-    {
-        $this->send($listing, $nights, "<closed>0</closed><min_stay_arrival>{$minNights}</min_stay_arrival>");   // an int: safe in XML
-    }
-
-    private function send(ChannelListing $listing, Stay $nights, string $restrictions): void
-    {
         $xml = sprintf(
-            '<request><hotel_id>%s</hotel_id><date from="%s" to="%s">%s</date></request>',
+            '<request><hotel_id>%s</hotel_id>%s</request>',
             htmlspecialchars($listing->external_listing_id, ENT_XML1),            // never trust a value inside XML
-            $nights->checkIn->toDateString(),
-            $nights->checkOut->subDay()->toDateString(),
-            $restrictions,
+            implode('', $dates),                                                 // every run of the year, one request
         );
 
         $response = Http::withBasicAuth($this->username, $this->password)
@@ -531,53 +531,6 @@ final readonly class BookingComApi implements ChannelApi
 
             $page++;
         } while ($response->json('has_more') === true);
-    }
-}`,
-        },
-        {
-          path: 'app/Channels/ThrottledChannelApi.php',
-          code: String.raw`<?php
-
-namespace App\Channels;
-
-use App\Bookings\Stay;
-use App\Models\ChannelListing;
-use Carbon\CarbonImmutable;
-use Closure;
-use Illuminate\Support\Facades\RateLimiter;
-
-final readonly class ThrottledChannelApi implements ChannelApi
-{
-    public function __construct(
-        private ChannelApi $inner,
-        private string $channel,
-        private int $perMinute,
-    ) {
-    }
-
-    public function closeDates(ChannelListing $listing, Stay $nights): void
-    {
-        $this->throttle(fn () => $this->inner->closeDates($listing, $nights));
-    }
-
-    public function openDates(ChannelListing $listing, Stay $nights, int $minNights): void
-    {
-        $this->throttle(fn () => $this->inner->openDates($listing, $nights, $minNights));
-    }
-
-    public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
-    {
-        $this->throttle(fn () => null);                                  // counts the first page; polls are rare
-        return $this->inner->reservationsUpdatedSince($listing, $since);
-    }
-
-    private function throttle(Closure $call): void
-    {
-        $key = "channel-api:{$this->channel}";
-
-        if (RateLimiter::attempt($key, $this->perMinute, $call, decaySeconds: 60) === false) {
-            throw ChannelRateLimited::wait($this->channel, RateLimiter::availableIn($key));
-        }
     }
 }`,
         },
@@ -648,12 +601,13 @@ class PushAvailability implements ShouldQueue, ShouldBeUniqueUntilProcessing
         $api = $channels->for($this->listing->channel)->api();
         $property = $this->listing->property;                           // read when the job runs: the newest rules
 
+        $calendar = array_map(
+            fn (array $run): array => [...$run, 'minNights' => $property->min_nights],   // every run gets the property's minimum
+            $runs->for($property, now()->startOfDay(), self::DAYS),
+        );
+
         try {
-            foreach ($runs->for($property, now()->startOfDay(), self::DAYS) as $run) {
-                $run['open']
-                    ? $api->openDates($this->listing, $run['nights'], $property->min_nights)
-                    : $api->closeDates($this->listing, $run['nights']);
-            }
+            $api->updateCalendar($this->listing, $calendar);
         } catch (ChannelRateLimited $e) {
             $this->release($e->retryAfter);                             // scene 16
             return;
@@ -837,46 +791,6 @@ it('refuses a date change that shortens a stay below the minimum', function () {
 
     expect($booking->fresh()->stay->nights())->toBe(3);                            // the incident’s second door
 });`,
-      },
-      {
-        path: 'tests/Unit/ThrottledChannelApiTest.php',
-        code: String.raw`<?php
-
-use App\Bookings\Stay;
-use App\Channels\ChannelApi;
-use App\Channels\ChannelRateLimited;
-use App\Channels\ThrottledChannelApi;
-use App\Models\ChannelListing;
-use Carbon\CarbonImmutable;
-
-it('stops calling at the limit and says how long to wait', function () {
-    $inner = new class implements ChannelApi {
-        public int $calls = 0;
-
-        public function closeDates(ChannelListing $listing, Stay $nights): void
-        {
-            $this->calls++;
-        }
-
-        public function openDates(ChannelListing $listing, Stay $nights, int $minNights): void
-        {
-        }
-
-        public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
-        {
-            return [];
-        }
-    };
-    $api = new ThrottledChannelApi($inner, 'airbnb', perMinute: 2);
-    $nights = Stay::fromDates('2027-07-10', '2027-07-13');
-
-    $api->closeDates(new ChannelListing(), $nights);
-    $api->closeDates(new ChannelListing(), $nights);
-
-    expect(fn () => $api->closeDates(new ChannelListing(), $nights))->toThrow(ChannelRateLimited::class)
-        ->and($inner->calls)->toBe(2);                                   // the third call never reached the channel
-});`,
-        after: ['Scene 16’s test fake implements `ChannelApi` too, so it takes the new argument; PHP would refuse to load it otherwise, and the whole suite would stop.'],
       },
     ],
   },

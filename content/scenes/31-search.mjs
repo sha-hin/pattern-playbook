@@ -61,7 +61,7 @@ class SearchController extends Controller
 }`,
           after: [
             'The booking side decides availability differently (scene 12): a night is taken by a **pending or confirmed** booking (`BookingStatus::blocking()`, scene 3), or by a **block from a channel** (`external_blocks`). Search wrote its own version of the rule, and got two parts of it wrong.',
-            'Look for the rule in the code and there are four copies: `CreateBooking`, `ChangeBookingDates`, this search, and none at all where a host moves a booking to another property (scene 19 left a note: “Day 5 adds the availability check”).',
+            'Look for the rule in the code and there are three copies, in `CreateBooking`, `ChangeBookingDates` and this search, and none at all where a host moves a booking to another property (scene 19 left a note: “Day 5 adds the availability check”).',
           ],
         },
         {
@@ -75,9 +75,11 @@ use App\Http\Controllers\CalendarRulesController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
 use App\Http\Controllers\StayRulesController;
@@ -94,6 +96,7 @@ Route::get('/v1/search', SearchController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
     Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property');
@@ -110,6 +113,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -337,14 +342,18 @@ final class CreateBooking
 namespace App\Bookings;
 
 use App\Channels\CalendarSync;
+use App\Enums\BookingChangeStatus;
 use App\Enums\PaymentStatus;
+use App\Jobs\RefundDateChange;
 use App\Messaging\RescheduleGuestMessages;
 use App\Models\Booking;
 use App\Models\BookingChange;
 use App\Models\Property;
+use App\Money\Money;
 use App\Payments\PaymentGateway;
 use App\Pricing\LineItem;
 use App\Pricing\PriceQuoter;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 final readonly class ChangeBookingDates
@@ -372,6 +381,7 @@ final readonly class ChangeBookingDates
             $quote = $this->quoter->quote($booking->property, $newStay);
             $difference = $quote->total()->add($booking->total->negate());
 
+            $oldCheckIn = $booking->stay->checkInAt($booking->property);
             $booking->stay = $newStay;                                  // the nights are ours from now on
             $booking->total = $quote->total();
             $booking->save();
@@ -384,7 +394,8 @@ final readonly class ChangeBookingDates
             $this->calendar->bookingChanged($booking);                  // channels and the cleaning follow too
 
             if ($difference->amount <= 0) {
-                $change->forceFill(['status' => 'settled'])->save();    // a shorter stay: refunds go through scene 10's job
+                $change->forceFill(['status' => BookingChangeStatus::Settled])->save();   // nothing to collect
+                $this->refundGivenUpNights($booking, $change, $difference->negate(), $oldCheckIn);
                 return null;
             }
 
@@ -396,6 +407,27 @@ final readonly class ChangeBookingDates
 
             return $intent['client_secret'];
         });
+    }
+
+    /** Nights given up are refunded like a cancellation of those nights: by the booking's own policy (scene 10). */
+    private function refundGivenUpNights(Booking $booking, BookingChange $change, Money $givenUp, CarbonImmutable $oldCheckIn): void
+    {
+        $payment = $booking->payments()
+            ->where('status', PaymentStatus::Succeeded)
+            ->whereNotNull('provider_payment_id')
+            ->latest('id')
+            ->first();
+
+        if ($givenUp->amount === 0 || $payment === null) {
+            return;                                                     // nothing paid by card: support handles it by hand
+        }
+
+        $hours = (int) floor(now()->diffInHours($oldCheckIn, false));    // measured from the stay the guest booked
+        $refund = $booking->refundPolicy()->refundFor($givenUp, $hours);
+
+        if ($refund->amount > 0) {
+            RefundDateChange::dispatch($payment, $change, $refund)->afterCommit();
+        }
     }
 }`,
           after: ['`ignoring: $booking` is what lets a guest extend into nights that are already her own: 10–13 July extended to 10–15 July overlaps her current booking, which must not count.'],

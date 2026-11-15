@@ -103,12 +103,12 @@ it('returns the statement', function () {
             ['#', 'The line', 'What goes wrong', 'Scene'],
             ['1', 'the route has no `->can()`', '**Any logged-in user of any account** reads any property’s payouts by changing the id: an IDOR. A cleaner of the right account sees money too.', '19, 20'],
             ['2', '`Carbon::parse($request->input(\'month\'))`', 'No `month` gives **this month** silently (`parse(null)` is now); `month=abc` is a 500. Input is never validated.', '3'],
-            ['3', '`[$month->startOfMonth(), $month->endOfMonth()]`', '`Illuminate\\Support\\Carbon` is **mutable**: both calls change `$month` and return the same object, so both bounds are 31 July 23:59:59. The statement is **empty** for every month, and the shape-only test can’t tell.', '1'],
+            ['3', '`[$month->startOfMonth(), $month->endOfMonth()]`', '`Illuminate\\Support\\Carbon` is **mutable**: both calls change `$month` and return the same object, so both bounds are 31 July 23:59:59. The statement is **empty** for every month, and the shape-only test can’t tell.', '2'],
             ['4', '`$booking->total_cents * 0.15` … `/ 100` … `round()`', 'Money as floats, rounded per row and summed: the total drifts by cents from the sum of the rows. Finance reconciles to the cent.', '1, 11'],
             ['5', '`\'currency\' => \'EUR\'`', 'Danish hosts are paid in DKK. Their statement says EUR next to DKK amounts.', '1'],
-            ['6', '`Refund::whereHas(...)->sum()` inside the loop', 'One query per booking: an agency’s month is 400 bookings, 401 queries (strict mode doesn’t flag it: it’s a query, not a lazy load).', '32'],
-            ['7', '`\'email\' => $booking->guest_email`', 'A guest’s email in a payout document: not needed for the purpose, so not allowed (data minimisation, GDPR), and now stored in a cache for a day.', '31, 36'],
-            ['8', '`Cache::remember(..., 86400, ...)`', 'A refund made today is missing from the statement until tomorrow, with nothing to clear it. A money document is computed, never cached, unless something invalidates it.', '33'],
+            ['6', '`Refund::whereHas(...)->sum()` inside the loop', 'One query per booking: an agency’s month is 400 bookings, 401 queries (strict mode doesn’t flag it: it’s a query, not a lazy load).', '34'],
+            ['7', '`\'email\' => $booking->guest_email`', 'A guest’s email in a payout document: not needed for the purpose, so not allowed (data minimisation, GDPR), and now stored in a cache for a day.', '32, 40'],
+            ['8', '`Cache::remember(..., 86400, ...)`', 'A refund made today is missing from the statement until tomorrow, with nothing to clear it. A money document is computed, never cached, unless something invalidates it.', '35'],
           ],
           after: [
             'Smaller notes for the same review: `\'confirmed\'` should be `BookingStatus::Confirmed`; the closure parameter `$q` has no type; the docblock repeats the method name and says nothing. And the logic belongs in an action, so the controller only handles HTTP (scene 47’s architecture test would flag a query in a controller only if it used `DB`; the rule is wider than the test).',
@@ -397,11 +397,13 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\ExportController;
 use App\Http\Controllers\ListingController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PayoutStatementController;
 use App\Http\Controllers\PopularDestinationsController;
 use App\Http\Controllers\PropertyController;
@@ -430,39 +432,42 @@ Route::middleware('cache.headers:public;max_age=60;s_maxage=300;stale_while_reva
 // Everything a host does: logged in, inside one current account, limited per token, every id checked by a policy,
 // and each route names what an integration token must be allowed to do (scene 39). Retries are answered once.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class, Idempotent::class])->prefix('v1')->group(function (): void {
-    Route::get('/properties', [PropertyController::class, 'index'])->middleware('token-can:properties:read');             // the current account's properties
-    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('token-can:bookings:write');
-    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('token-can:properties:write');
-    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
-    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
-    Route::get('/properties/{property}/statement', PayoutStatementController::class)->can('viewFinancials', 'property')->middleware('token-can:reports:read');   // owners only
+    Route::get('/properties', [PropertyController::class, 'index'])->middleware('abilities:properties:read');             // the current account's properties
+    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('abilities:bookings:write');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property')->middleware('abilities:bookings:write');   // a host prices an offer for one guest
+    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('abilities:properties:write');
+    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
+    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
+    Route::get('/properties/{property}/statement', PayoutStatementController::class)->can('viewFinancials', 'property')->middleware('abilities:reports:read');   // owners only
 
-    Route::get('/bookings', [BookingController::class, 'index'])->middleware('token-can:bookings:read');
+    Route::get('/bookings', [BookingController::class, 'index'])->middleware('abilities:bookings:read');
     Route::get('/bookings/changes', BookingChangesController::class)               // before {booking}: "changes" is not an id
-        ->middleware(['token-can:bookings:read', Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes']);
-    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('token-can:bookings:read');
-    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('token-can:messages:read');   // owners and co-hosts: not cleaners
-    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('token-can:messages:write');
+        ->middleware(['abilities:bookings:read', Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes']);
+    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('abilities:bookings:read');
+    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('abilities:messages:read');   // owners and co-hosts: not cleaners
+    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('abilities:messages:write');
 
-    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('token-can:team:write');         // invite someone to the current account
-    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('token-can:team:write');
+    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('abilities:team:write');         // invite someone to the current account
+    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('abilities:team:write');
 
-    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('token-can:templates:write');
+    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('abilities:templates:write');
 
-    Route::get('/exports/{type}', ExportController::class)->middleware('token-can:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+    Route::put('/me/notifications', NotificationSettingsController::class)->middleware('abilities:*');   // how this user wants alerts: mail, SMS or both
 
-    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('token-can:*');            // a limited token can't mint tokens
-    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('token-can:*');
+    Route::get('/exports/{type}', ExportController::class)->middleware('abilities:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+
+    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('abilities:*');            // a limited token can't mint tokens
+    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('abilities:*');
 });
 
 // v2: only what changed in a breaking way. Everything else stays on v1, which is not going away.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class])->prefix('v2')->group(function (): void {
-    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('token-can:bookings:read');
+    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('abilities:bookings:read');
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -547,5 +552,5 @@ it('is for the account’s owners only, and needs a real month', function () {
       },
     ],
   },
-  next: 'That is the course: one rental platform, from launch week to an interview, through 52 incidents a real team ships and fixes. The page after this one builds the four patterns that had no honest place in the story.',
+  next: 'That is the course: one rental platform, from launch week to an interview, through 54 incidents a real team ships and fixes. The page after this one builds the five patterns that had no honest place in the story.',
 };

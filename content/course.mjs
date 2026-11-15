@@ -3,13 +3,13 @@
 // Each ready scene's content lives in content/scenes/<slug>.mjs.
 
 export const DAYS = [
-  { n: 1, title: 'Launch week', blurb: 'The first guests book and pay. Money, dates, the booking endpoint, double bookings, Stripe.' },
-  { n: 2, title: 'Money comes in', blurb: 'Quotes, Stripe webhooks, the booking lifecycle, refunds, reports and reconciliation.' },
-  { n: 3, title: 'Channels', blurb: 'Airbnb and Booking.com: iCal, real APIs, rate limits, queues and overbookings.' },
-  { n: 4, title: 'Hosts and guests', blurb: 'Teams and roles, automatic guest messages, notifications and changed dates.' },
-  { n: 5, title: 'Operations and pricing', blurb: 'Cleaning between stays, rate plans, rules for single dates, search, live calendars and the guest inbox.' },
-  { n: 6, title: 'Scale', blurb: 'Slow pages, caching and Redis, an outbox, safe retries, a partner API with versions and scoped tokens, and exports.' },
-  { n: 7, title: 'Production', blurb: 'Syncs and deadlocks, the busiest day, CDN and stampedes, search and reindexing, big tables, deploys on two servers, an incident, the interview and a code review.' },
+  { n: 1, title: 'Launch week', blurb: 'Launch week. The first guests book and pay. Money, dates, the booking endpoint, double bookings, Stripe.' },
+  { n: 2, title: 'Money comes in', blurb: 'Six weeks in. Quotes, Stripe webhooks, the booking lifecycle, refunds, reports and reconciliation.' },
+  { n: 3, title: 'Channels', blurb: 'Five months in. Airbnb and Booking.com: iCal, real APIs, rate limits, queues and overbookings.' },
+  { n: 4, title: 'Hosts and guests', blurb: 'A year in. Teams and roles, automatic guest messages, notifications and changed dates.' },
+  { n: 5, title: 'Operations and pricing', blurb: 'A year and a half in. Cleaning between stays, rate plans, rules for single dates, search, live calendars and the guest inbox.' },
+  { n: 6, title: 'Scale', blurb: 'Three years in: 21,000 properties and two million bookings. Slow pages, caching and Redis, an outbox, safe retries, a partner API with versions and scoped tokens, and exports.' },
+  { n: 7, title: 'Production', blurb: 'The following weeks. Syncs and deadlocks, the busiest day, CDN and stampedes, search and reindexing, big tables, deploys on two servers, an incident, the interview and a code review.' },
 ];
 
 export const SCENES = [
@@ -31,15 +31,15 @@ export const SCENES = [
   // Day 3 · Channels
   { n: 12, day: 3, slug: '12-ical', incident: 'Two families, one cabin, one night', patterns: [], learn: 'iCal sync: match by UID, updateOrCreate, deletes scoped to the source, one transaction', ready: true },
   { n: 13, day: 3, slug: '13-channel-api', incident: 'Every Airbnb call has failed with 401 for an hour', patterns: ['Adapter', 'Manager / Driver', 'Factory Method'], learn: 'One interface for every channel, an adapter each, Laravel’s Manager, OAuth token refresh under a lock', ready: true },
-  { n: 14, day: 3, slug: '14-channel-kits', incident: 'Two days of Booking.com reservations never arrived', patterns: ['Abstract Factory'], learn: 'One kit per channel: API client, signature verifier and payload mapper built from that channel’s own configuration', ready: true },
+  { n: 14, day: 3, slug: '14-channel-kits', incident: 'A day of Booking.com reservations never arrived', patterns: ['Abstract Factory'], learn: 'One kit per channel: API client, signature verifier and payload mapper built from that channel’s own configuration', ready: true },
   { n: 15, day: 3, slug: '15-out-of-order', incident: 'A cancellation arrived before the booking', patterns: [], learn: 'Versioned upserts under a lock, tombstones, a polling fallback, recorded payloads with Http::fake()', ready: true },
   { n: 16, day: 3, slug: '16-rate-limits', incident: 'Airbnb blocked us for an hour', patterns: ['Decorator'], learn: 'Retries only for real blips, a shared Redis rate limit, 429 and Retry-After, release() and retryUntil()', ready: true },
-  { n: 17, day: 3, slug: '17-queues', incident: '642 pushes queued in one minute', patterns: ['Command', 'Command Bus'], learn: 'State instead of changes, ShouldBeUniqueUntilProcessing, WithoutOverlapping, two Redis queues, Horizon, retry_after, the worker loop', ready: true },
+  { n: 17, day: 3, slug: '17-queues', incident: '642 pushes queued in one minute', patterns: ['Command', 'Command Bus'], learn: 'State instead of changes, one request per calendar, ShouldBeUniqueUntilProcessing, WithoutOverlapping, two Redis queues, Horizon, retry_after, the worker loop', ready: true },
   { n: 18, day: 3, slug: '18-overbooking', incident: 'Same night sold on Airbnb and Booking.com', patterns: ['Mediator'], learn: 'One coordinator for every calendar change: overbookings recorded and reported once, every channel updated', ready: true },
 
   // Day 4 · Hosts and guests
   { n: 19, day: 4, slug: '19-tenancy', incident: 'A host saw another host’s bookings', patterns: [], learn: 'IDOR, queries that start from the account, policies with 404s, scoped exists rules, no mass assignment', ready: true },
-  { n: 20, day: 4, slug: '20-roles', incident: 'The cleaner can see payouts', patterns: [], learn: 'Roles and policies, Gate::before, invitations with signed URLs, removing a member', ready: true },
+  { n: 20, day: 4, slug: '20-roles', incident: 'The cleaner can see payouts', patterns: [], learn: 'Roles and policies, Gate::before; follow-up: invitations with signed URLs, removing a member', ready: true },
   { n: 21, day: 4, slug: '21-send-times', incident: 'Arrival message sent at 3 a.m.', patterns: [], learn: 'Message templates, send_at built in the property’s timezone, DST tests, a scheduler with chunkById(), the review request after check-out', ready: true },
   { n: 22, day: 4, slug: '22-never-twice', incident: 'Guest got the door code twice', patterns: ['Observer', 'Event Dispatcher'], learn: 'An atomic pending → sent claim; a BookingCancelled event with independent listeners', ready: true },
   { n: 23, day: 4, slug: '23-date-change', incident: 'Dates changed, the payment failed, the booking is half-changed', patterns: ['Memento'], learn: 'Snapshot before the change, restore exactly when the payment fails, messages rescheduled', ready: true },
@@ -68,7 +68,7 @@ export const SCENES = [
   // Day 7 · Production
   { n: 41, day: 7, slug: '41-ical-at-scale', incident: 'iCal calendars are three hours out of date', patterns: ['Unit of Work'], learn: 'Changes worked out in memory and written in one short transaction: upsert(), one delete, only real differences written; follow-up: deadlocks, REPEATABLE READ, gap and next-key locks', ready: true },
   { n: 42, day: 7, slug: '42-load', incident: 'Busiest day of the year: search p99 is 8 seconds', patterns: [], learn: 'k6 at a fixed arrival rate, p95 and p99, EXPLAIN and a composite index, read replicas, sticky, what must read the primary; follow-up: Cache::flexible() against a stampede; and a CDN with Cache-Control, ETag and purging', ready: true },
-  { n: 43, day: 7, slug: '43-search-fallback', incident: 'Meilisearch restarted, search returned 500 for ten minutes', patterns: ['Repository', 'Flyweight'], learn: 'Scout and Meilisearch behind one search interface, the SQL search as a fallback, contract tests for both, the Eloquent repository debate; follow-up: an amenities filter (an enum: PHP’s own Flyweight) and reindexing without downtime by swapping indexes', ready: true },
+  { n: 43, day: 7, slug: '43-search-fallback', incident: 'Meilisearch restarted, search returned 500 for ten minutes', patterns: ['Repository'], learn: 'Scout and Meilisearch behind one search interface, the SQL search as a fallback, contract tests for both, the Eloquent repository debate; follow-up: an amenities filter (an enum: PHP’s own Flyweight) and reindexing without downtime by swapping indexes', ready: true },
   { n: 44, day: 7, slug: '44-big-tables', incident: 'Adding a column locked bookings for 20 minutes', patterns: [], learn: 'Metadata locks, ALGORITHM=INSTANT and lock_wait_timeout, reports off the primary, batched backfills, gh-ost; follow-up: retention with MassPrunable, archiving, and why not partitioning', ready: true },
   { n: 45, day: 7, slug: '45-deploys', incident: 'Deployed at 14:00, workers ran old code until 16:00', patterns: [], learn: 'Release directories and an atomic switch, OPcache, horizon:terminate, Supervisor, onOneServer() on two servers, CI, Octane; follow-up: Reverb on two servers through Redis', ready: true },
   { n: 46, day: 7, slug: '46-incident', incident: 'Stuck queue, a worker eating memory', patterns: [], learn: 'Logs → metrics → reproduce → fix → postmortem; static state in workers, memory, maxJobs and maxTime, wait-time alerts', ready: true },
@@ -80,9 +80,9 @@ export const SCENES = [
 // After the story: patterns that have no honest place in this PMS, each built for real outside the app.
 export const OUTSIDE = {
   slug: '50-outside-the-story',
-  title: 'Four patterns outside the story',
-  learn: 'Composite, Data Mapper, Interpreter and Visitor, each built from scratch for a job where it fits, with tests',
-  patterns: ['Composite', 'Data Mapper', 'Interpreter', 'Visitor'],
+  title: 'Five patterns outside the story',
+  learn: 'Composite, Data Mapper, Interpreter, Visitor and Flyweight, each built from scratch for a job where it fits, with tests',
+  patterns: ['Composite', 'Data Mapper', 'Interpreter', 'Visitor', 'Flyweight'],
   ready: true,
 };
 

@@ -6,7 +6,7 @@ export default {
     channel: '#incidents',
     when: 'Thursday 19:47',
     messages: [
-      ['Alert · bookings', '**Two confirmed bookings** for Nyhavn flat, 10–13 July. Created at 19:46:58.112 and 19:46:58.116.'],
+      ['Alert · bookings', '**Two bookings** for Nyhavn flat, 10–13 July. Created at 19:46:58.112 and 19:46:58.116.'],
       ['Sara · tech lead', 'The overlap check from yesterday is in place and every test is green. So how did both get through?'],
     ],
   },

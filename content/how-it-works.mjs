@@ -89,7 +89,7 @@ export default {
     'Each booking stores the policy it was sold under, as a class that computes the refund.',
   ),
   11: how(
-    picture([{ label: 'Stripe', steps: [['1,900 refunds']] }, { label: 'our table', steps: [['1,899 refunds']] }], ['nobody compares: €40 unexplained', 'x']),
+    picture([{ label: 'Stripe', steps: [['190 refunds']] }, { label: 'our table', steps: [['189 refunds']] }], ['nobody compares: €40 unexplained', 'x']),
     picture([{ label: 'Stripe, page by page', steps: [['iterator'], ['compare', 'v'], ['difference', 'v2']] }, { label: 'our rows, lazily', steps: [['lazyById()'], ['compare', 'v']] }], ['every night, automatically', 'v']),
     'A refund made in Stripe’s dashboard never reached our table, and nothing compared the two.',
     'A nightly job streams both sides through a generator and reports each difference.',
@@ -119,19 +119,19 @@ export default {
     'Each reservation keeps the channel’s version; under a lock, an older one is ignored.',
   ),
   16: how(
-    picture([{ steps: [['3 workers'], ['retry every error', 'x'], ['40× the limit', 'x']] }], ['Airbnb blocks the app key', 'x']),
+    picture([{ steps: [['every worker'], ['retry every error', 'x'], ['17× the limit', 'x']] }], ['Airbnb blocks the app key', 'x']),
     picture([{ steps: [['shared Redis limit', 'v'], ['429: wait Retry-After', 'v'], ['within the limit', 'v2']] }], ['retry only what can succeed', 'v']),
     'Every worker retried everything at full speed, together.',
     'All workers share one rate limit in Redis, honour 429 and Retry-After, and retry only real blips.',
   ),
   17: how(
-    picture([{ steps: [['321 imports'], ['642 pushes', 'x'], ['emails wait', 'x']] }], ['one push per change, on the default queue', 'x']),
-    picture([{ steps: [['321 imports'], ['1 push per listing', 'v'], ['channels queue', 'v2']] }], ['the full state, coalesced', 'v']),
+    picture([{ steps: [['642 imports'], ['642 pushes', 'x'], ['emails wait', 'x']] }], ['one push per change, on the default queue', 'x']),
+    picture([{ steps: [['642 imports'], ['1 push per listing', 'v'], ['channels queue', 'v2']] }], ['the full state, coalesced', 'v']),
     'Every change queued its own push, in front of guest emails.',
-    'A unique job per listing sends the whole calendar state; a burst becomes one push, on its own queue.',
+    'A unique job per listing sends the whole calendar in one request; a burst becomes one push per listing, on its own queue.',
   ),
   18: how(
-    picture([{ label: 'Airbnb', steps: [['booking 22:10'], ['push 40 s later']] }, { label: 'Booking.com', steps: [['sells it 22:10'], ['nobody warned', 'x']] }]),
+    picture([{ label: 'Airbnb', steps: [['booking arrives'], ['push 40 s later']] }, { label: 'Booking.com', steps: [['sells it in between'], ['nobody warned', 'x']] }]),
     picture([{ steps: [['any calendar change'], ['CalendarSync', 'v'], ['clash recorded', 'v2']] }, { steps: [['host told once', 'v2'], ['every channel updated', 'v2']] }]),
     'Two channels can sell the same night within seconds; nothing looked for the clash.',
     'Every change goes through one coordinator, which records a clash, tells the host and updates the channels.',
@@ -143,10 +143,16 @@ export default {
     'Every query starts from the current account; anything else is a 404.',
   ),
   20: how(
-    picture([{ label: 'cleaner', steps: [['opens a booking'], ['sees €1,105', 'x']] }, { label: 'co-host', steps: [['owner’s password', 'x']] }]),
-    picture([{ label: 'cleaner', steps: [['opens a booking'], ['policy: role', 'v'], ['tasks only', 'v2']] }, { label: 'co-host', steps: [['signed invitation', 'v'], ['own login', 'v2']] }]),
-    'Every member saw everything, and people shared one login.',
-    'Policies decide by role; members join with their own login through an invitation.',
+    picture([{ label: 'cleaner', steps: [['opens a booking'], ['sees €1,105', 'x']] }]),
+    picture([{ label: 'cleaner', steps: [['opens a booking'], ['policy: role', 'v'], ['tasks only', 'v2']] }]),
+    'Every member saw everything.',
+    'Policies decide by role; owners get through Gate::before.',
+  ),
+  '20:invitations': how(
+    picture([{ label: 'co-host', steps: [['owner’s password', 'x'], ['is the owner', 'x']] }]),
+    picture([{ label: 'co-host', steps: [['signed invitation', 'v'], ['own login, own role', 'v2']] }]),
+    'People shared one login, so a co-host was the owner.',
+    'Members join with their own login through a signed invitation, and can be removed.',
   ),
   21: how(
     picture([{ steps: [['1 day before, 15:00'], ['in UTC', 'x'], ['03:04 in Queenstown', 'x']] }]),
@@ -159,6 +165,12 @@ export default {
     picture([{ label: 'worker A', steps: [['UPDATE … WHERE pending', 'v'], ['1 row: sends', 'v2']] }, { label: 'worker B', steps: [['UPDATE … WHERE pending', 'v'], ['0 rows: stops', 'v2']] }]),
     'Two workers both saw the message as pending and both sent it.',
     'Sending starts with one conditional update; only the worker that changed the row sends.',
+  ),
+  '22:cancellations': how(
+    picture([{ label: 'cancel', steps: [['booking cancelled'], ['messages still pending', 'x'], ['key box code sent', 'x']] }]),
+    picture([{ label: 'cancel', steps: [['BookingCancelled', 'v'], ['listener: stop messages', 'v2'], ['listener: email guest', 'v2']] }]),
+    'Cancelling never touched the booking’s messages.',
+    'The cancellation is an event; each consequence is its own listener.',
   ),
   23: how(
     picture([{ steps: [['5 nights saved'], ['charge €300'], ['declined: half changed', 'x']] }]),
@@ -180,6 +192,15 @@ export default {
     ], ['one message, any channel', 'v']),
     'The notification only knew one way of delivering.',
     'The message says what; each channel class knows how to deliver it; the guest’s choice picks one.',
+  ),
+  '25:whatsapp-templates': how(
+    picture([{ label: 'the arrival message', steps: [['free text'], ['WhatsApp'], ['error 131047', 'x']] }], ['a business can’t start a chat with free text', 'x']),
+    picture([
+      { label: 'when the host saves', steps: [['template'], ['submitted to Meta', 'v'], ['approved', 'v2']] },
+      { label: 'when it is sent', steps: [['approved?'], ['WhatsApp template', 'v2']] },
+    ], ['not approved yet: email', 'v']),
+    'WhatsApp refuses free text unless the guest wrote first.',
+    'Each host template is registered with Meta; until it is approved, the message goes by email.',
   ),
   26: how(
     picture([{ steps: [['stay extended'], ['task: 14 July', 'x'], ['cleaner walks in', 'x']] }]),
@@ -242,7 +263,7 @@ export default {
     'A caching proxy keys entries by a price version, bumped after commit; bookings read the database.',
   ),
   '35:eviction': how(
-    picture([{ steps: [['one Redis, allkeys-lru'], ['memory full'], ['evicts sessions, jobs', 'x']] }], ['and the price versions', 'x']),
+    picture([{ steps: [['one Redis, allkeys-lru'], ['memory full'], ['evicts sessions, locks', 'x']] }], ['and the price versions', 'x']),
     picture([{ label: 'may forget', steps: [['cache Redis', 'v'], ['allkeys-lru']] }, { label: 'must not', steps: [['data Redis', 'v'], ['noeviction', 'v2']] }]),
     'Cache, sessions, queues and counters shared one Redis that deletes the least recently used key.',
     'Two instances: the cache may evict; queues, sessions, locks and price versions never are.',
@@ -339,9 +360,9 @@ export default {
     'With scaling on, each broadcast goes through Redis to every Reverb server.',
   ),
   46: how(
-    picture([{ steps: [['every job'], ['static array keeps models', 'x'], ['memory → killed', 'x']] }]),
+    picture([{ steps: [['every job'], ['static array keeps calendars', 'x'], ['memory → killed', 'x']] }]),
     picture([{ steps: [['no state between jobs', 'v'], ['maxJobs / maxTime', 'v'], ['memory flat', 'v2']] }], ['and an alert on queue wait', 'v']),
-    'A static array kept every model the worker had ever loaded.',
+    'A static array kept every calendar the worker had ever built.',
     'Workers keep nothing between jobs, restart on a schedule, and queue wait times are alerted on.',
   ),
 };

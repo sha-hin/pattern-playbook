@@ -6,7 +6,7 @@ export default {
     channel: '#finance',
     when: 'Friday 09:05',
     messages: [
-      ['Lina · finance', 'May closing. Stripe says we refunded **€40.00 more** than our system shows. I’ve been through 1,900 refunds by hand and can’t find it.'],
+      ['Lina · finance', 'May closing. Stripe says we refunded **€40.00 more** than our system shows. I’ve been through 190 refunds by hand and can’t find it.'],
       ['Mona · support', 'Oh. A guest complained about a broken heater on the 12th and I refunded €40 straight from the Stripe dashboard. Was I not supposed to?'],
     ],
   },
@@ -197,7 +197,7 @@ final class RefundComparison
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_02_06_000001_create_reconciliation_issues_table.php',
+          path: 'database/migrations/2024_06_07_000001_create_reconciliation_issues_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -214,7 +214,6 @@ return new class extends Migration
             $table->string('kind');
             $table->string('provider_id');                        // the Stripe refund id
             $table->text('details');
-            $table->timestamp('resolved_at')->nullable();         // set by finance once explained
             $table->timestamps();
             $table->unique(['day', 'kind', 'provider_id']);        // re-running a night adds nothing twice
         });

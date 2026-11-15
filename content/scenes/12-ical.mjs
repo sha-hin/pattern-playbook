@@ -1,13 +1,13 @@
 // Scene 12 · iCal sync from Airbnb and Booking.com: match by UID, deletes scoped to the source, one transaction.
 
 export default {
-  description: 'Two families arrived for the same night because the iCal import wiped and rebuilt every block, for every channel, in copy-pasted code. Fix it in Laravel: one importer that saves events by UID, deletes only its own channel’s blocks, and does it all in one transaction',
+  description: 'Two families arrived for the same night because the iCal import wiped and rebuilt every block, for every channel, in copy-pasted code. Fix it in Laravel: one importer that saves events by UID, deletes only its own channel’s blocks, and does it all in one transaction.',
   incident: {
     channel: '#incidents',
     when: 'Monday 08:20',
     messages: [
       ['Ahmed · host', 'A family is standing outside the Lake Cabin with an **Airbnb** booking for tonight. Another family is inside with a **Nordic Stays** booking for the same nights. The nights were blocked on Airbnb two weeks ago.'],
-      ['Karim · developer', 'The iCal import deletes every block for the cabin **first**, then downloads the feed. At 03:00 the download hung until the server killed the process, so the cabin had no blocks until the next run 15 minutes later. That’s when the direct booking came in.'],
+      ['Karim · developer', 'The iCal import deletes every block for the cabin **first**, then downloads the feed. At 03:00 on Saturday the download hung until the server killed the process, so the cabin had no blocks until the next run 15 minutes later. That’s when the direct booking came in.'],
     ],
   },
   sections: [
@@ -69,7 +69,7 @@ END:VCALENDAR`,
       text: ['`unique(property_id, source, uid)` makes "one row per channel event" a database rule. Updating a block finds it by its UID instead of deleting and re-inserting it.'],
       blocks: [
         {
-          path: 'database/migrations/2026_03_02_000001_create_ical_tables.php',
+          path: 'database/migrations/2024_09_09_000001_create_ical_tables.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -316,7 +316,6 @@ final readonly class IcalEvent
 namespace App\Channels\Ical;
 
 use App\Bookings\Stay;
-use App\Channels\Ical\IcalImporter;
 use App\Enums\Channel;
 use App\Models\ExternalBlock;
 use App\Models\IcalFeed;

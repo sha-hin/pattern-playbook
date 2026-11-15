@@ -18,13 +18,13 @@ export default {
         {
           table: [
             ['#', 'Step', 'Where', 'Scene'],
-            ['1', '`POST /api/v1/properties/412/bookings` with an `Idempotency-Key`', 'the mobile app', '35'],
-            ['2', 'Middleware, in order: `auth:sanctum` (who), `SetCurrentAccount` (which account), `Idempotent` (a retry?)', '`routes/api.php`', '19, 35'],
+            ['1', '`POST /api/v1/properties/412/bookings` with an `Idempotency-Key`', 'the mobile app', '37'],
+            ['2', 'Middleware, in order: `auth:sanctum` (who), `SetCurrentAccount` (which account), `Idempotent` (a retry?)', '`routes/api.php`', '19, 37'],
             ['3', 'Route model binding loads property 412; `->can(\'createBooking\', \'property\')` asks the policy', '`PropertyPolicy`', '3, 20'],
             ['4', 'The Form Request validates the input, including the minimum stay', '`StoreBookingRequest`', '3, 25, 29'],
             ['5', 'The controller hands over to one action and returns a resource', '`BookingController::store`', '3'],
-            ['6', 'The action: transaction, lock the property, the availability rule, the price, save the hold and its lines', '`CreateBooking`', '4, 7, 30'],
-            ['7', 'The coordinator: overbookings, the cleaning, a push per channel, the open calendars, the partner’s outbox row', '`CalendarSync`', '18, 26, 31, 34'],
+            ['6', 'The action: transaction, lock the property, the availability rule, the price, save the hold and its lines', '`CreateBooking`', '4, 7, 31'],
+            ['7', 'The coordinator: overbookings, the cleaning, a push per channel, the open calendars, the partner’s outbox row', '`CalendarSync`', '18, 26, 32, 36'],
             ['8', 'Commit. Only now do the queued pushes, broadcasts and notifications leave', '`afterCommit()`', '9, 17'],
             ['9', 'The guest pays; Stripe’s webhook is stored, answered 200, processed in a job', '`ProcessStripeWebhook`', '8'],
             ['10', 'The state confirms the hold; the guest’s messages are scheduled at local times', '`BookingConfirmation`, `ConfirmedState`', '6, 9, 21'],
@@ -100,8 +100,8 @@ export default {
     return $reflector->newInstanceArgs($dependencies);
 }`,
           after: [
-            '`make()` checks the bindings first: a `singleton()` returns the one instance (scene 5), a contextual binding gives `QuoteController` the cached rates (scene 35), an interface without a binding is an error at once. Everything else is built by reading its constructor.',
-            'That is why every class here takes its dependencies in the constructor and none of them calls `app()` inside a method: the dependencies are visible, and a test can pass different ones.',
+            '`make()` checks the bindings first: a `singleton()` returns the one instance (scene 5), a contextual binding gives `QuoteController`’s constructor the cached rates (scene 35), an interface without a binding is an error at once. Everything else is built by reading its constructor.',
+            'That is why every class here takes its dependencies in the constructor and none of them calls `app()` inside a method: the dependencies are visible, and a test can pass different ones. Jobs and Form Requests get theirs as arguments of `handle()` and `rules()`. The one exception is a queued notification (scene 24): it is serialized and rebuilt by the queue, so there is no constructor to inject into, and it resolves its renderer when it runs.',
           ],
         },
       ],
@@ -151,7 +151,7 @@ arch('debugging calls never reach production')
     ->expect(['dd', 'dump', 'var_dump', 'ray'])
     ->not->toBeUsed();
 
-arch('env() is read in config files only')                           // under config:cache, env() returns null (scene 46)
+arch('env() is read in config files only')                           // under config:cache, env() returns null (scene 45)
     ->expect('env')
     ->not->toBeUsed();
 
@@ -194,7 +194,6 @@ namespace App\Accounts;
 use App\Models\AccountInvitation;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
-use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class AcceptInvitation
 {
@@ -204,17 +203,51 @@ final class AcceptInvitation
             $invitation = AccountInvitation::whereKey($invitation->id)->lockForUpdate()->firstOrFail();   // two clicks: one waits here
 
             if ($invitation->accepted_at !== null) {
-                throw new HttpException(410, 'This invitation was already used.');
+                throw InvitationNotUsable::alreadyUsed();
             }
 
             if (mb_strtolower($user->email) !== $invitation->email) {
-                throw new HttpException(403, 'This invitation is for another email address.');
+                throw InvitationNotUsable::forAnotherEmail();
             }
 
             $invitation->account->users()->syncWithoutDetaching([$user->id => ['role' => $invitation->role->value]]);
             $invitation->forceFill(['accepted_at' => now()])->save();
             $user->forceFill(['current_account_id' => $invitation->account_id])->save();
         });
+    }
+}`,
+        },
+        {
+          text: ['The action says what went wrong in its own words. The exception knows its status code (as in scene 33), so the action never mentions HTTP:'],
+          path: 'app/Accounts/InvitationNotUsable.php',
+          code: String.raw`<?php
+
+namespace App\Accounts;
+
+use Illuminate\Http\JsonResponse;
+use RuntimeException;
+
+/** An invitation that exists but can't be accepted by this user now. Laravel renders it with its status. */
+final class InvitationNotUsable extends RuntimeException
+{
+    private function __construct(string $message, private readonly int $status)
+    {
+        parent::__construct($message);
+    }
+
+    public static function alreadyUsed(): self
+    {
+        return new self('This invitation was already used.', 410);
+    }
+
+    public static function forAnotherEmail(): self
+    {
+        return new self('This invitation is for another email address.', 403);
+    }
+
+    public function render(): JsonResponse
+    {
+        return response()->json(['message' => $this->getMessage()], $this->status);
     }
 }`,
         },

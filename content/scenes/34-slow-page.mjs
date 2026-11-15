@@ -186,7 +186,7 @@ class Property extends Model
     public function nextStay(): HasOne
     {
         return $this->hasOne(Booking::class)->ofMany(
-            ['check_in' => 'min'],                                     // the earliest check-in wins (ties: the lowest id)
+            ['check_in' => 'min'],                                     // the earliest check-in wins (ties: the highest id)
             fn (Builder $query) => $query
                 ->whereIn('status', BookingStatus::blocking())
                 ->where('check_in', '>=', today()->toDateString()),
@@ -297,9 +297,11 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PropertyController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
@@ -318,6 +320,7 @@ Route::get('/v1/search', SearchController::class);
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::get('/properties', [PropertyController::class, 'index']);             // the current account's properties
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
     Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property');
     Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property');
     Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property');
@@ -336,6 +339,8 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
     Route::delete('/members/{user}', [AccountMemberController::class, 'destroy']);
 
     Route::post('/message-templates', [MessageTemplateController::class, 'store']);
+
+    Route::put('/me/notifications', NotificationSettingsController::class);   // how this user wants alerts: mail, SMS or both
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.

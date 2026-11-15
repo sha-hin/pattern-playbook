@@ -248,7 +248,7 @@ class BookingPolicy
         },
         {
           title: 'Routes: every id is checked',
-          text: ['For another account’s booking the policy answers **404, not 403**: a 403 would confirm that booking 813 exists. `Response::denyAsNotFound()` does exactly that. A member without the right role gets a 403, because they may know the booking exists.', 'Every host route now lives in one group: logged in, inside the current account, and every booking id checked. The cancel, payment and mark-paid routes from earlier scenes move into it too.'],
+          text: ['For another account’s booking the policy answers **404, not 403**: a 403 would confirm that booking 813 exists. `Response::denyAsNotFound()` does exactly that. A member without the right role gets a 403, because they may know the booking exists. Property routes keep the plain 403 from scene 3: a listing is public (guests find it in search), so its id is no secret; a booking’s is.', 'Every host route now lives in one group: logged in, inside the current account, and every booking id checked. The cancel, payment and mark-paid routes from earlier scenes move into it too.'],
           path: 'routes/api.php',
           code: String.raw`<?php
 
@@ -256,6 +256,7 @@ use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -270,6 +271,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
 
     Route::get('/bookings', [BookingController::class, 'index']);
     Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
@@ -304,13 +306,13 @@ use Illuminate\Validation\Rule;
 class MoveBookingRequest extends FormRequest
 {
     /** @return array<string, list<mixed>> */
-    public function rules(): array
+    public function rules(Account $account): array                          // the current account, injected like in a controller
     {
         return [
             'property_id' => [
                 'required',
                 'integer',
-                Rule::exists('properties', 'id')->where('account_id', app(Account::class)->id),   // yours, not just existing
+                Rule::exists('properties', 'id')->where('account_id', $account->id),   // yours, not just existing
             ],
         ];
     }
@@ -367,6 +369,9 @@ it('hides another account’s booking on every endpoint', function (string $meth
 })->with([
     'show' => ['GET', '/api/v1/bookings/{booking}', []],
     'move' => ['PATCH', '/api/v1/bookings/{booking}/property', ['property_id' => 1]],
+    'pay' => ['POST', '/api/v1/bookings/{booking}/payment', []],
+    'cancel' => ['POST', '/api/v1/bookings/{booking}/cancel', []],
+    'mark paid' => ['POST', '/api/v1/bookings/{booking}/mark-paid', []],
 ]);
 
 it('lists only our own bookings', function () {

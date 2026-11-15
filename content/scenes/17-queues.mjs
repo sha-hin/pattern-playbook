@@ -1,13 +1,13 @@
 // Scene 17 · Command and Command Bus: one coalesced push per listing, on a Redis queue under Horizon.
 
 export default {
-  description: 'After a Booking.com outage, Nordic Stays queued 642 calendar pushes in a minute, and some opened nights that later pushes had closed. Fix it in Laravel with one self-contained command per listing, ShouldBeUniqueUntilProcessing to coalesce bursts, WithoutOverlapping, Redis queues under Horizon, and a look at the worker loop.',
+  description: 'After a Booking.com outage, Nordic Stays queued 642 calendar pushes in a minute, and some opened nights that later pushes had closed. Fix it in Laravel with one self-contained command per listing that sends the whole calendar in one request, ShouldBeUniqueUntilProcessing to coalesce bursts, WithoutOverlapping, Redis queues under Horizon, and a look at the worker loop.',
   incident: {
     channel: '#incidents',
     when: 'Monday 07:55',
     messages: [
-      ['Alert · queues', 'Queue `default`: **642 jobs** waiting, oldest 38 minutes. Guest emails are stuck behind them.'],
-      ['Karim · developer', 'Booking.com was down overnight. At 07:30 the poll (scene 15) caught up 321 reservations at once, and every import queued one push per channel listing of its property: 321 × 2 = 642. And Ahmed says two nights that are **booked** show as **open** on Airbnb.'],
+      ['Alert · queues', 'Queue `default`: **642 jobs** waiting, oldest 25 minutes. Guest emails are stuck behind them.'],
+      ['Karim · developer', 'Booking.com was down overnight. At 07:30 the poll (scene 15) caught up 642 new, changed and cancelled reservations at once, and every import queued one push to the property’s Airbnb listing: 642 jobs. And Ahmed says two nights that are **booked** show as **open** on Airbnb.'],
     ],
   },
   sections: [
@@ -24,7 +24,7 @@ foreach ($property->channelListings as $listing) {
 
 // CancelBooking: the same, with $close = false`,
           after: [
-            'Each job carries a **change**: "close 1–4 August", "open 2–3 August". 321 imports produced 642 of them, and they all wait in the one queue that also sends guest emails.',
+            'Each job carries a **change**: "close 1–4 August", "open 2–3 August". 642 imports produced 642 of them, and they all wait in the one queue that also sends guest emails.',
             'Worse, changes only make sense in order, and queues don’t promise order. Workers run jobs in parallel and retries come back later, so an "open" that was queued first can finish after the "close" that should have replaced it. That’s how booked nights showed as open on Airbnb.',
           ],
         },
@@ -82,7 +82,221 @@ final class AvailabilityRuns
         return $runs;
     }
 }`,
-          after: ['A year with 30 bookings is about 60 runs, so about 60 calls per push, well inside the rate limit from scene 16.'],
+        },
+        {
+          title: 'One request per push',
+          text: ['A year with 30 bookings is about 60 runs. Sent one call at a time, that is about 60 calls per push: a whole minute of a channel’s budget at scene 16’s limit, for every listing in a burst. Both channels accept many date ranges in one request (Airbnb a list of operations, Booking.com several `<date>` elements), so the interface stops describing one change and describes the whole calendar:'],
+          path: 'app/Channels/ChannelApi.php',
+          code: String.raw`<?php
+
+namespace App\Channels;
+
+use App\Bookings\Stay;
+use App\Models\ChannelListing;
+use Carbon\CarbonImmutable;
+
+interface ChannelApi
+{
+    /**
+     * Send the listing's calendar as it is now, in one request: every run of nights, open or closed.
+     * Throws ChannelRequestFailed when the channel refuses.
+     *
+     * @param  non-empty-list<array{nights: Stay, open: bool}>  $runs
+     */
+    public function updateCalendar(ChannelListing $listing, array $runs): void;
+
+    /** @return iterable<ChannelReservation> every reservation of the listing modified since $since */
+    public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable;
+}`,
+          after: ['`closeDates()` and `openDates()` go: from now on nothing sends a single change. PHP refuses to load a class that implements the interface without `updateCalendar()`, so both adapters, the rate limiter and the test fake from scene 16 change below, and none can be forgotten.'],
+        },
+        {
+          path: 'app/Channels/Airbnb/AirbnbApi.php',
+          code: String.raw`<?php
+
+namespace App\Channels\Airbnb;
+
+use App\Channels\ChannelApi;
+use App\Channels\ChannelRequestFailed;
+use App\Enums\Channel;
+use App\Models\ChannelListing;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Http;
+
+final readonly class AirbnbApi implements ChannelApi
+{
+    public function __construct(
+        private AirbnbTokens $tokens,
+        private string $baseUrl,
+    ) {
+    }
+
+    public function updateCalendar(ChannelListing $listing, array $runs): void
+    {
+        $operations = array_map(fn (array $run): array => [
+            'start_date' => $run['nights']->checkIn->toDateString(),
+            'end_date' => $run['nights']->checkOut->subDay()->toDateString(),   // Airbnb counts nights inclusively
+            'availability' => $run['open'] ? 'available' : 'unavailable',
+        ], $runs);
+
+        $response = Http::withToken($this->tokens->for($listing))
+            ->timeout(10)
+            ->retry([200, 600], when: ChannelRequestFailed::worthRetrying(...), throw: false)   // two more tries, 200 and 600 ms apart
+            ->acceptJson()
+            ->put("{$this->baseUrl}/calendars/{$listing->external_listing_id}", ['operations' => $operations]);
+
+        if ($response->failed()) {
+            throw ChannelRequestFailed::from(Channel::Airbnb, $response);  // never a silent 401 again
+        }
+    }
+
+    public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
+    {
+        $mapper = new AirbnbReservationMapper();
+        $cursor = null;
+
+        do {
+            $response = Http::withToken($this->tokens->for($listing))->timeout(10)->acceptJson()
+                ->get("{$this->baseUrl}/reservations", array_filter([
+                    'listing_id' => $listing->external_listing_id,
+                    'updated_since' => $since->toIso8601String(),
+                    'cursor' => $cursor,
+                ]));
+
+            if ($response->failed()) {
+                throw ChannelRequestFailed::from(Channel::Airbnb, $response);
+            }
+
+            foreach ($response->json('reservations') as $reservation) {
+                yield $mapper->reservation(['reservation' => $reservation]);   // the same mapper as the webhooks
+            }
+
+            $cursor = $response->json('next_cursor');
+        } while ($cursor !== null);
+    }
+}`,
+          after: ['The retry from scene 16 stays safe: repeating this request sends the same calendar again.'],
+        },
+        {
+          text: ['Booking.com, one `<date>` per run in one XML request:'],
+          path: 'app/Channels/BookingCom/BookingComApi.php',
+          code: String.raw`<?php
+
+namespace App\Channels\BookingCom;
+
+use App\Channels\ChannelApi;
+use App\Channels\ChannelRequestFailed;
+use App\Enums\Channel;
+use App\Models\ChannelListing;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Http;
+
+final readonly class BookingComApi implements ChannelApi
+{
+    public function __construct(
+        private string $baseUrl,
+        private string $username,
+        private string $password,
+    ) {
+    }
+
+    public function updateCalendar(ChannelListing $listing, array $runs): void
+    {
+        $dates = array_map(fn (array $run): string => sprintf(
+            '<date from="%s" to="%s"><closed>%d</closed></date>',
+            $run['nights']->checkIn->toDateString(),
+            $run['nights']->checkOut->subDay()->toDateString(),                  // the last night, inclusive
+            $run['open'] ? 0 : 1,
+        ), $runs);
+
+        $xml = sprintf(
+            '<request><hotel_id>%s</hotel_id>%s</request>',
+            htmlspecialchars($listing->external_listing_id, ENT_XML1),            // never trust a value inside XML
+            implode('', $dates),                                                 // every run of the year, one request
+        );
+
+        $response = Http::withBasicAuth($this->username, $this->password)
+            ->timeout(10)
+            ->retry([200, 600], when: ChannelRequestFailed::worthRetrying(...), throw: false)   // two more tries, 200 and 600 ms apart
+            ->withBody($xml, 'text/xml')
+            ->post("{$this->baseUrl}/hotels/xml/availability");
+
+        // Booking.com-style XML APIs can answer 200 with an error inside the body
+        if ($response->failed() || str_contains($response->body(), '<error')) {
+            throw ChannelRequestFailed::from(Channel::BookingCom, $response);
+        }
+    }
+
+    public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
+    {
+        $mapper = new BookingComReservationMapper();
+        $page = 1;
+
+        do {
+            $response = Http::withBasicAuth($this->username, $this->password)->timeout(10)->acceptJson()
+                ->get("{$this->baseUrl}/hotels/json/reservations", [
+                    'hotel_id' => $listing->external_listing_id,
+                    'last_change' => $since->utc()->format('Y-m-d H:i:s'),
+                    'page' => $page,
+                ]);
+
+            if ($response->failed()) {
+                throw ChannelRequestFailed::from(Channel::BookingCom, $response);
+            }
+
+            foreach ($response->json('reservations') as $reservation) {
+                yield $mapper->reservation(['reservation' => $reservation]);   // the same mapper as the webhooks
+            }
+
+            $page++;
+        } while ($response->json('has_more') === true);
+    }
+}`,
+        },
+        {
+          text: ['The rate limiter wraps the new method. One push is now one count against the channel’s limit:'],
+          path: 'app/Channels/ThrottledChannelApi.php',
+          code: String.raw`<?php
+
+namespace App\Channels;
+
+use App\Models\ChannelListing;
+use Carbon\CarbonImmutable;
+use Closure;
+use Illuminate\Support\Facades\RateLimiter;
+
+final readonly class ThrottledChannelApi implements ChannelApi
+{
+    public function __construct(
+        private ChannelApi $inner,
+        private string $channel,
+        private int $perMinute,
+    ) {
+    }
+
+    public function updateCalendar(ChannelListing $listing, array $runs): void
+    {
+        $this->throttle(fn () => $this->inner->updateCalendar($listing, $runs));   // one push, one request, one count
+    }
+
+    public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
+    {
+        $this->throttle(fn () => null);                                  // counts the first page; polls are rare
+        return $this->inner->reservationsUpdatedSince($listing, $since);
+    }
+
+    private function throttle(Closure $call): void
+    {
+        $key = "channel-api:{$this->channel}";
+
+        if (RateLimiter::hit($key, decaySeconds: 60) > $this->perMinute) {   // count first: one atomic increment in Redis
+            throw ChannelRateLimited::wait($this->channel, RateLimiter::availableIn($key));
+        }
+
+        $call();
+    }
+}`,
+          after: ['At Airbnb’s 60 a minute, the incident’s 642 imports now cost at most 642 requests, one per listing that changed: about eleven minutes of budget. At 60 calls per push they would have cost about eleven hours.'],
         },
       ],
     },
@@ -94,7 +308,7 @@ final class AvailabilityRuns
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_03_09_000001_add_push_status_to_channel_listings_table.php',
+          path: 'database/migrations/2024_09_16_000001_add_push_status_to_channel_listings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -178,9 +392,7 @@ class PushAvailability implements ShouldQueue, ShouldBeUniqueUntilProcessing
         $api = $channels->for($this->listing->channel)->api();
 
         try {
-            foreach ($runs->for($this->listing->property, now()->startOfDay(), self::DAYS) as $run) {
-                $run['open'] ? $api->openDates($this->listing, $run['nights']) : $api->closeDates($this->listing, $run['nights']);
-            }
+            $api->updateCalendar($this->listing, $runs->for($this->listing->property, now()->startOfDay(), self::DAYS));   // the year, one request
         } catch (ChannelRateLimited $e) {
             $this->release($e->retryAfter);                             // scene 16
             return;
@@ -326,7 +538,7 @@ class ExpireHolds extends Command
 }`,
         },
         {
-          text: ['And the channel import, whose 321 reservations started the incident. Now they queue at most one push per listing:'],
+          text: ['And the channel import, whose 642 reservations started the incident. Now they queue at most one push per listing:'],
           path: 'app/Channels/ImportChannelReservation.php',
           code: String.raw`<?php
 
@@ -414,7 +626,7 @@ php artisan horizon:install`,
     'driver' => 'redis',
     'connection' => env('REDIS_QUEUE_CONNECTION', 'default'),
     'queue' => env('REDIS_QUEUE', 'default'),
-    'retry_after' => 660,            // longer than the slowest job's timeout (600 below)
+    'retry_after' => 180,            // longer than the slowest job's timeout (120 below)
     'block_for' => 5,                // wait up to 5 s for a job instead of polling Redis in a tight loop
     'after_commit' => true,          // every dispatch waits for the open transaction to commit
 ],`,
@@ -439,7 +651,7 @@ php artisan horizon:install`,
             'queue' => ['channels'],
             'maxProcesses' => 4,                            // more workers wouldn't help: the channels' limits are the limit
             'tries' => 0,
-            'timeout' => 600,                               // a full push can take minutes; still < retry_after (660)
+            'timeout' => 60,                                // a push is one request: three tries of 10 s at most
         ],
     ],
 ],`,
@@ -561,7 +773,7 @@ it('groups the window into open and closed runs', function () {
     ]);
 });
 
-it('sends every run and records the push', function () {
+it('sends the whole calendar in one request and records the push', function () {
     config(['services.airbnb' => ['base_url' => 'https://airbnb.test/v2', 'token_url' => 'https://airbnb.test/oauth/token', 'client_id' => 'id', 'client_secret' => 'secret', 'webhook_secret' => 's']]);
     ChannelConnection::forceCreate(['account_id' => $this->property->account_id, 'channel' => Channel::Airbnb, 'access_token' => 'a', 'refresh_token' => 'r', 'expires_at' => now()->addHour()]);
     Booking::factory()->for($this->property)->forStay('2027-06-03', 2)->create();
@@ -569,10 +781,175 @@ it('sends every run and records the push', function () {
 
     app()->call([new PushAvailability($this->listing), 'handle']);
 
-    Http::assertSent(fn (Request $request): bool => $request['start_date'] === '2027-06-03' && $request['availability'] === 'unavailable');
+    Http::assertSentCount(1);                                              // one request per push, however many runs
+    Http::assertSent(fn (Request $request): bool => count($request['operations']) === 3
+        && $request['operations'][1] === ['start_date' => '2027-06-03', 'end_date' => '2027-06-04', 'availability' => 'unavailable']);
     expect($this->listing->fresh()->last_pushed_at)->not->toBeNull();
 });`,
-        after: ['`Queue::fake()` keeps the unique lock: the job’s `ShouldBeUnique` check runs in `PendingDispatch` before any queue, real or fake, sees it.'],
+        after: ['`Queue::fake()` keeps the unique lock: the job’s `ShouldBeUnique` check runs in `PendingDispatch` before any queue, real or fake, sees it.', 'Mutation: send one request per run again and `assertSentCount(1)` fails with 3.'],
+      },
+      {
+        title: 'The channel tests from scenes 14 and 16, on the new method',
+        text: ['They called `closeDates()`, which no longer exists. Each now sends a small calendar instead:'],
+        path: 'tests/Feature/ChannelApiTest.php',
+        code: String.raw`<?php
+
+use App\Bookings\Stay;
+use App\Channels\ChannelManager;
+use App\Channels\ChannelRequestFailed;
+use App\Enums\Channel;
+use App\Models\ChannelConnection;
+use App\Models\ChannelListing;
+use App\Models\Property;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+
+beforeEach(function () {
+    config([
+        'services.airbnb' => ['base_url' => 'https://airbnb.test/v2', 'token_url' => 'https://airbnb.test/oauth/token', 'client_id' => 'id', 'client_secret' => 'secret'],
+        'services.booking_com' => ['base_url' => 'https://booking.test', 'username' => 'user', 'password' => 'pass'],
+    ]);
+    $this->property = Property::factory()->create();
+    $this->connection = ChannelConnection::forceCreate([
+        'account_id' => $this->property->account_id, 'channel' => Channel::Airbnb,
+        'access_token' => 'old-access', 'refresh_token' => 'old-refresh', 'expires_at' => now()->addHour(),
+    ]);
+    $this->airbnb = ChannelListing::forceCreate(['property_id' => $this->property->id, 'channel' => Channel::Airbnb, 'external_listing_id' => '41793625']);
+    $this->bookingCom = ChannelListing::forceCreate(['property_id' => $this->property->id, 'channel' => Channel::BookingCom, 'external_listing_id' => '1290031']);
+    $this->runs = [
+        ['nights' => Stay::fromDates('2027-07-10', '2027-07-13'), 'open' => false],
+        ['nights' => Stay::fromDates('2027-07-13', '2027-07-20'), 'open' => true],
+    ];
+});
+
+it('sends the calendar to Airbnb as JSON, with the last night inclusive', function () {
+    Http::fake(['airbnb.test/*' => Http::response(['ok' => true])]);
+
+    app(ChannelManager::class)->for(Channel::Airbnb)->api()->updateCalendar($this->airbnb, $this->runs);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'PUT'
+        && $request->url() === 'https://airbnb.test/v2/calendars/41793625'
+        && $request->hasHeader('Authorization', 'Bearer old-access')
+        && $request['operations'] === [
+            ['start_date' => '2027-07-10', 'end_date' => '2027-07-12', 'availability' => 'unavailable'],
+            ['start_date' => '2027-07-13', 'end_date' => '2027-07-19', 'availability' => 'available'],
+        ]);
+});
+
+it('sends the calendar to Booking.com as XML, and treats an error inside a 200 as a failure', function () {
+    Http::fake(['booking.test/*' => Http::response('<response><error code="401">Bad credentials</error></response>', 200)]);
+
+    expect(fn () => app(ChannelManager::class)->for(Channel::BookingCom)->api()->updateCalendar($this->bookingCom, $this->runs))
+        ->toThrow(ChannelRequestFailed::class, 'booking_com answered 200');
+});
+
+it('refreshes an expiring token before calling, and stores the new pair', function () {
+    $this->connection->update(['expires_at' => now()->addSeconds(30)]);
+    Http::fake([
+        'airbnb.test/oauth/token' => Http::response(['access_token' => 'new-access', 'refresh_token' => 'new-refresh', 'expires_in' => 3600]),
+        'airbnb.test/v2/*' => Http::response(['ok' => true]),
+    ]);
+
+    app(ChannelManager::class)->for(Channel::Airbnb)->api()->updateCalendar($this->airbnb, $this->runs);
+
+    expect($this->connection->fresh())
+        ->access_token->toBe('new-access')
+        ->refresh_token->toBe('new-refresh');
+    Http::assertSent(fn (Request $request): bool => $request->hasHeader('Authorization', 'Bearer new-access'));
+});
+
+it('stores tokens encrypted', function () {
+    expect($this->connection->getRawOriginal('access_token'))->not->toContain('old-access');
+});`,
+      },
+      {
+        path: 'tests/Feature/ChannelRetriesTest.php',
+        code: String.raw`<?php
+
+use App\Bookings\Stay;
+use App\Channels\ChannelManager;
+use App\Channels\ChannelRateLimited;
+use App\Channels\ChannelRequestFailed;
+use App\Enums\Channel;
+use App\Models\ChannelConnection;
+use App\Models\ChannelListing;
+use App\Models\Property;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Http;
+
+beforeEach(function () {
+    config(['services.airbnb' => ['base_url' => 'https://airbnb.test/v2', 'token_url' => 'https://airbnb.test/oauth/token', 'client_id' => 'id', 'client_secret' => 'secret', 'webhook_secret' => 's', 'requests_per_minute' => 300]]);
+    $property = Property::factory()->create();
+    ChannelConnection::forceCreate(['account_id' => $property->account_id, 'channel' => Channel::Airbnb, 'access_token' => 'a', 'refresh_token' => 'r', 'expires_at' => now()->addHour()]);
+    $this->listing = ChannelListing::forceCreate(['property_id' => $property->id, 'channel' => Channel::Airbnb, 'external_listing_id' => '41793625']);
+    $this->close = fn () => app(ChannelManager::class)->for(Channel::Airbnb)->api()->updateCalendar($this->listing, [['nights' => Stay::fromDates('2027-07-10', '2027-07-13'), 'open' => false]]);
+});
+
+it('retries a 503 and succeeds on the third attempt', function () {
+    Http::fake(['airbnb.test/v2/*' => Http::sequence()->push('Unavailable', 503)->push('Unavailable', 503)->push(['ok' => true])]);
+
+    ($this->close)();
+
+    Http::assertSentCount(3);
+});
+
+it('never retries a 429 or a 400', function (int $status, string $exception) {
+    Http::fake(['airbnb.test/v2/*' => Http::response('No', $status, ['Retry-After' => '30'])]);
+
+    expect($this->close)->toThrow($exception);
+    Http::assertSentCount(1);                                              // the incident: no burst of retries
+})->with([
+    'rate limited' => [429, ChannelRateLimited::class],
+    'bad request' => [400, ChannelRequestFailed::class],
+]);
+
+it('reads Retry-After as seconds or as an HTTP date', function (string $header, int $seconds) {
+    $this->travelTo(CarbonImmutable::parse('2027-06-01 10:00:00', 'UTC'));
+
+    expect(ChannelRateLimited::fromRetryAfter('airbnb', $header)->retryAfter)->toBe($seconds);
+})->with([
+    'seconds' => ['120', 120],
+    'a date' => ['Tue, 01 Jun 2027 10:02:30 GMT', 150],                  // the form that used to become 0
+    'a date in the past' => ['Tue, 01 Jun 2027 09:00:00 GMT', 1],
+    'missing' => ['', 60],
+    'unreadable' => ['soon', 60],
+]);`,
+      },
+      {
+        path: 'tests/Unit/ThrottledChannelApiTest.php',
+        code: String.raw`<?php
+
+use App\Bookings\Stay;
+use App\Channels\ChannelApi;
+use App\Channels\ChannelRateLimited;
+use App\Channels\ThrottledChannelApi;
+use App\Models\ChannelListing;
+use Carbon\CarbonImmutable;
+
+it('stops calling at the limit and says how long to wait', function () {
+    $inner = new class implements ChannelApi {
+        public int $calls = 0;
+
+        public function updateCalendar(ChannelListing $listing, array $runs): void
+        {
+            $this->calls++;
+        }
+
+        public function reservationsUpdatedSince(ChannelListing $listing, CarbonImmutable $since): iterable
+        {
+            return [];
+        }
+    };
+    $api = new ThrottledChannelApi($inner, 'airbnb', perMinute: 2);
+    $runs = [['nights' => Stay::fromDates('2027-07-10', '2027-07-13'), 'open' => false]];
+
+    $api->updateCalendar(new ChannelListing(), $runs);
+    $api->updateCalendar(new ChannelListing(), $runs);
+
+    expect(fn () => $api->updateCalendar(new ChannelListing(), $runs))->toThrow(ChannelRateLimited::class)
+        ->and($inner->calls)->toBe(2);                                   // the third call never reached the channel
+});`,
+        after: ['The fake implements the new method; without it PHP would refuse to load the class, and the whole suite would stop.'],
       },
     ],
   },

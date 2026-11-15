@@ -1,4 +1,4 @@
-# Pattern Playbook: advanced Laravel in 7 days, one PMS, 52 production incidents
+# Pattern Playbook: advanced Laravel in 7 days, one PMS, 54 production incidents
 
 **Live course:** https://sha-hin.github.io/pattern-playbook/
 
@@ -7,7 +7,7 @@ busiest day. Every scene starts with something breaking in production. You read 
 fix it the way a senior Laravel team would, and see the design pattern and framework internals behind
 the fix. Each scene ends with its Pest tests, folded.
 
-For Laravel developers: about 2–3 hours a day for a week.
+For Laravel developers: about 2–4 hours of careful reading a day for a week, twice that if you type and run the code.
 
 By [Mohamed Shahin](https://sha-hin.github.io).
 

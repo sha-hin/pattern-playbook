@@ -7,7 +7,7 @@ export default {
     when: 'Thursday 16:10',
     messages: [
       ['Mikkel · Hygge Homes (integration)', 'Booking **9134** (created 15:02) is in your app but never reached our system. Our cleaners and key handover weren’t scheduled. Are there others?'],
-      ['Karim · developer', 'Redis failed over at **15:02:10**, while Jonas moved the queue to its new Redis instance (scene 35’s follow-up). For about 40 seconds every queue dispatch failed. Six bookings were committed in that window, and their partner messages were never queued.'],
+      ['Karim · developer', 'Redis failed over at **15:02:10**, while Jonas restarted the data Redis with its new settings (scene 35’s follow-up). For about 40 seconds every queue dispatch failed. Six bookings were committed in that window, and their partner messages were never queued.'],
       ['Mona · support', 'Two of those six guests also saw an error page, although their booking went through.'],
     ],
   },
@@ -17,7 +17,7 @@ export default {
       text: ['Agencies like Hygge Homes run their own systems for keys and staff, and asked to be told about every booking change. An account can now set a webhook URL; Nordic Stays posts every booking change to it, signed with the account’s secret.'],
       blocks: [
         {
-          path: 'database/migrations/2026_04_23_000001_add_webhook_to_accounts_table.php',
+          path: 'database/migrations/2027_06_03_000001_add_webhook_to_accounts_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -145,7 +145,7 @@ class NotifyPartner implements ShouldQueue
 }`,
           after: [
             '`afterCommit()` was the right instinct: never tell a partner about a booking that might still roll back. But it makes two steps that can’t succeed or fail together. **1.** MySQL commits the booking. **2.** Laravel pushes the job to Redis. If step 2 fails (Redis failing over, the network, a deploy killing the process between the two), the booking exists and the message doesn’t, and nothing will ever retry it: there is no job to retry.',
-            'The exception from step 2 also reached the guest as an error page, for a booking that had in fact been made.',
+            'The exception from step 2 also reached the guest as an error page, for a booking that had in fact been made (part 3).',
           ],
         },
       ],
@@ -158,7 +158,7 @@ class NotifyPartner implements ShouldQueue
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_24_000001_create_outbox_messages_table.php',
+          path: 'database/migrations/2027_06_10_000001_create_outbox_messages_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -207,7 +207,11 @@ class OutboxMessage extends Model
         return ['payload' => 'array', 'published_at' => 'datetime'];
     }
 
-    /** Write a message for the account's partner, inside the caller's transaction. */
+    /**
+     * Write a message for the account's partner, inside the caller's transaction.
+     *
+     * @param array<string, mixed> $payload
+     */
     public static function record(Account $account, string $type, int $version, array $payload): self
     {
         return self::forceCreate([
@@ -249,6 +253,7 @@ use App\Models\Overbooking;
 use App\Models\Property;
 use App\Notifications\OverbookingDetected;
 use App\Operations\PlanTurnover;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 
 final class CalendarSync
@@ -266,7 +271,7 @@ final class CalendarSync
 
         $this->turnover->forBooking($booking);                          // the cleaning follows the booking
 
-        PushAvailability::forProperty($booking->property);           // every channel learns the new state (scene 17)
+        $this->pushChannels($booking->property);                        // every channel learns the new state (scene 17)
         $this->tellScreens($booking->property);                         // and every open calendar
         $this->tellPartner($booking);                                   // and the account's own system, through the outbox
     }
@@ -274,26 +279,40 @@ final class CalendarSync
     /** A booking moved away from this property: its nights are free here now. */
     public function bookingLeft(Property $property): void
     {
-        PushAvailability::forProperty($property);
+        $this->pushChannels($property);
         $this->tellScreens($property);
     }
 
     /** An iCal sync changed the blocks of a property (scene 12). */
     public function blocksChanged(Property $property): void
     {
-        PushAvailability::forProperty($property);
+        $this->pushChannels($property);
         $this->tellScreens($property);
     }
 
     /** The host changed a rule the channels enforce for us, like the minimum stay. */
     public function stayRulesChanged(Property $property): void
     {
-        PushAvailability::forProperty($property);
+        $this->pushChannels($property);
+    }
+
+    /** Written with the change, so a push lost after the commit is found again (part 3). */
+    private function pushChannels(Property $property): void
+    {
+        $property->channelListings()->update(['push_due_at' => now()]);
+
+        $this->afterCommit(fn () => PushAvailability::forProperty($property));
     }
 
     private function tellScreens(Property $property): void
     {
-        CalendarChanged::dispatch($property->account_id, $property->id);   // queued, and only after the commit
+        $this->afterCommit(fn () => CalendarChanged::dispatch($property->account_id, $property->id));   // a reload after reconnect heals a lost one
+    }
+
+    /** Hints for other systems: a failed dispatch is reported, and never turns a saved booking into an error page. */
+    private function afterCommit(callable $dispatch): void
+    {
+        DB::afterCommit(fn () => rescue($dispatch, report: true));
     }
 
     /** The booking as it is now, not what changed: a partner that missed one message still ends up right. */
@@ -333,7 +352,7 @@ final class CalendarSync
 
             if ($overbooking->wasRecentlyCreated) {
                 $owners = $booking->property->account->users()->wherePivot('role', MembershipRole::Owner->value)->get();
-                Notification::send($owners, (new OverbookingDetected($overbooking))->afterCommit());
+                $this->afterCommit(fn () => Notification::send($owners, new OverbookingDetected($overbooking)));   // the clash itself is a row: the dashboard shows it either way
             }
         }
     }
@@ -344,7 +363,7 @@ final class CalendarSync
           path: 'terminal',
           lang: 'shell',
           code: String.raw`rm app/Jobs/NotifyPartner.php`,
-          after: ['The channel pushes and screen updates keep using `afterCommit()` dispatches. They can be lost the same way, but they heal themselves: the next change pushes the **whole** calendar (scene 17), and screens reload after a reconnect (scene 32). A partner’s message has no next time, so it goes through the outbox.'],
+          after: ['A partner’s message has no next time, so it goes through the outbox. The channel pushes and screen updates are different: each one sends the whole state, so a later one replaces a lost one. Part 3 makes sure there is a later one.'],
         },
       ],
     },
@@ -466,6 +485,151 @@ Schedule::command('model:prune')->dailyAt('04:20');                             
         },
       ],
     },
+    {
+      title: 'The fix, part 3: the side effects that aren’t messages',
+      text: [
+        'Two of the six guests saw an error page. After the commit, `CalendarSync` dispatched a channel push and a screen update, Redis refused both, and the exception reached the guest. Neither is worth an error page: the booking is saved, and both have another way to catch up.',
+        'So each one runs after the commit inside `rescue()`: a failure is **reported** (the on-call phone rings), never thrown at the guest. A screen catches up on its own when it reconnects (scene 32). A channel needs more: if no other change comes, nothing would push that property again, and Booking.com would keep selling the nights. So the change also writes, in the same transaction, that the listing **owes** a push. A scheduled task finds the listings whose push never ran:',
+      ],
+      blocks: [
+        {
+          path: 'database/migrations/2027_06_11_000002_add_push_due_at_to_channel_listings_table.php',
+          code: String.raw`<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('channel_listings', function (Blueprint $table) {
+            $table->timestamp('push_due_at')->nullable();               // the last change the channel must hear about
+            $table->index('push_due_at');                               // the task below reads it every minute
+        });
+    }
+};`,
+        },
+        {
+          text: ['A push now records the moment it **started** as `last_pushed_at`: a change made while it was running is newer than that, so it is pushed again.'],
+          path: 'app/Jobs/PushAvailability.php',
+          code: String.raw`<?php
+
+namespace App\Jobs;
+
+use App\Channels\AvailabilityRuns;
+use App\Channels\ChannelManager;
+use App\Channels\ChannelRateLimited;
+use App\Models\ChannelListing;
+use App\Models\Property;
+use DateTimeInterface;
+use Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Throwable;
+
+class PushAvailability implements ShouldQueue, ShouldBeUniqueUntilProcessing
+{
+    use Queueable;
+
+    public const DAYS = 365;
+
+    public int $uniqueFor = 900;                                       // a stuck lock frees itself after 15 minutes
+
+    public function __construct(public ChannelListing $listing)
+    {
+        $this->onQueue('channels');                                     // never in front of guest emails again
+    }
+
+    /** Dispatch one push per listing of the property, after the current transaction commits. */
+    public static function forProperty(Property $property): void
+    {
+        foreach ($property->channelListings as $listing) {
+            self::dispatch($listing)->afterCommit();
+        }
+    }
+
+    public function uniqueId(): string
+    {
+        return (string) $this->listing->id;                             // one waiting push per listing
+    }
+
+    /** @return list<object> */
+    public function middleware(): array
+    {
+        return [(new WithoutOverlapping("push-listing-{$this->listing->id}"))->releaseAfter(30)->expireAfter(600)];
+    }
+
+    public function retryUntil(): DateTimeInterface
+    {
+        return now()->addHours(2);
+    }
+
+    /** @return list<int> */
+    public function backoff(): array
+    {
+        return [30, 120, 300, 900];
+    }
+
+    public function handle(ChannelManager $channels, AvailabilityRuns $runs): void
+    {
+        $started = now();                                               // what this push can vouch for: changes until now
+        $api = $channels->for($this->listing->channel)->api();
+
+        try {
+            $api->updateCalendar($this->listing, $runs->for($this->listing->property, now()->startOfDay(), self::DAYS));   // each run with its own minimum
+        } catch (ChannelRateLimited $e) {
+            $this->release($e->retryAfter);                             // scene 16
+            return;
+        }
+
+        $this->listing->forceFill(['last_pushed_at' => $started, 'last_push_error' => null])->save();
+    }
+
+    public function failed(Throwable $exception): void
+    {
+        $this->listing->forceFill(['last_push_error' => $exception->getMessage()])->save();
+    }
+}`,
+        },
+        {
+          path: 'routes/console.php',
+          code: String.raw`<?php
+
+use App\Jobs\PushAvailability;
+use App\Jobs\SyncIcalFeed;
+use App\Models\ChannelListing;
+use App\Models\IcalFeed;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Schedule;
+
+// The server runs the scheduler once a minute:  * * * * * php artisan schedule:run
+// Locally:                                     php artisan schedule:work
+
+Schedule::command('bookings:expire-holds')->everyMinute()->withoutOverlapping();
+Schedule::command('payments:reconcile-refunds')->dailyAt('03:10')->withoutOverlapping();
+
+Schedule::call(function (): void {
+    IcalFeed::query()->lazyById()->each(fn (IcalFeed $feed) => SyncIcalFeed::dispatch($feed));
+})->everyFifteenMinutes()->name('sync-ical-feeds')->withoutOverlapping();
+Schedule::command('channels:poll')->everyTenMinutes()->withoutOverlapping();
+Schedule::command('messages:send-due')->everyMinute()->withoutOverlapping()->onOneServer();
+Schedule::command('bookings:revert-unpaid-changes')->everyMinute()->withoutOverlapping();
+Schedule::call(function (): void {
+    ChannelListing::query()
+        ->where('push_due_at', '<', now()->subMinutes(2))               // a push should have started by now
+        ->where(fn (Builder $q) => $q->whereNull('last_pushed_at')->orWhereColumn('last_pushed_at', '<', 'push_due_at'))
+        ->lazyById()
+        ->each(fn (ChannelListing $listing) => PushAvailability::dispatch($listing));   // unique per listing: never a second one waiting
+})->everyMinute()->name('push-missed-calendars')->withoutOverlapping()->onOneServer();
+Schedule::command('outbox:relay')->everyMinute()->withoutOverlapping()->onOneServer();   // one relay at a time keeps the order
+Schedule::command('model:prune')->dailyAt('04:20');                                          // delivered outbox messages, after a week`,
+          after: ['`CalendarSync` above already calls `pushChannels()`. At 15:02 this would have meant six bookings saved, six guests sent to their confirmation page, six reported errors, and every channel pushed by about 15:05.'],
+        },
+      ],
+    },
   ],
   reveal: {
     names: ['Transactional Outbox'],
@@ -496,13 +660,17 @@ Schedule::command('model:prune')->dailyAt('04:20');                             
         code: String.raw`<?php
 
 use App\Channels\CalendarSync;
+use App\Enums\Channel;
+use App\Jobs\PushAvailability;
 use App\Models\Account;
 use App\Models\Booking;
+use App\Models\ChannelListing;
 use App\Models\OutboxMessage;
 use App\Models\Property;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 
 beforeEach(function () {
     $this->account = Account::factory()->create();
@@ -556,6 +724,31 @@ it('holds an account’s later messages while an earlier one is failing', functi
     $this->artisan('outbox:relay');
 
     Http::assertSentCount(1);                                                    // the cancellation waits for the booking
+});
+
+it('keeps a channel push owed when Redis refuses it, and pushes it from the schedule', function () {
+    Queue::fake();
+    $listing = ChannelListing::forceCreate(['property_id' => $this->booking->property_id, 'channel' => Channel::BookingCom, 'external_listing_id' => '1290031']);
+
+    $this->travelTo('2027-06-01 15:02');
+    DB::transaction(fn () => app(CalendarSync::class)->bookingChanged($this->booking));
+    expect($listing->fresh()->push_due_at->equalTo(now()))->toBeTrue();         // written with the change
+
+    $this->travelTo('2027-06-01 15:05');
+    Queue::fake();                                                               // the push at 15:02 never reached Redis
+    $this->artisan('schedule:test', ['--name' => 'push-missed-calendars'])->assertSuccessful();
+
+    Queue::assertPushed(PushAvailability::class, fn (PushAvailability $job): bool => $job->listing->is($listing));
+});
+
+it('does not push again a listing that was pushed after its last change', function () {
+    Queue::fake();
+    $listing = ChannelListing::forceCreate(['property_id' => $this->booking->property_id, 'channel' => Channel::BookingCom, 'external_listing_id' => '1290031']);
+    $listing->forceFill(['push_due_at' => now()->subMinutes(10), 'last_pushed_at' => now()->subMinutes(9)])->save();
+
+    $this->artisan('schedule:test', ['--name' => 'push-missed-calendars'])->assertSuccessful();
+
+    Queue::assertNotPushed(PushAvailability::class);
 });`,
         after: ['The first test is the incident: whatever happens after the commit, the message is already in MySQL, so a Redis failover can no longer lose it.'],
       },

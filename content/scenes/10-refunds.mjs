@@ -6,7 +6,7 @@ export default {
     channel: '#finance',
     when: 'Thursday 11:40',
     messages: [
-      ['Lina · finance', 'A guest cancelled the Lake Cabin **three days** before arrival and got **€1,105.50 back, everything**. She booked in March, under the **strict** policy: nothing back in the last 14 days.'],
+      ['Lina · finance', 'A guest cancelled the Lake Cabin **three days** before arrival and got **€1,105.50 back, everything**. She booked in May, under the **strict** policy: nothing back in the last 14 days.'],
       ['Ahmed · host', 'I switched the cabin to **flexible** last week, for new winter bookings. Not for the bookings I already had. I turned down other guests for her dates.'],
     ],
   },
@@ -51,17 +51,17 @@ class CancelBookingController extends Controller
         return new BookingResource($booking);
     }
 }`,
-          after: ['The rules themselves are right. The input is wrong: the policy comes from the **property**, read at the moment of cancelling. The guest agreed to *strict* in March; the property says *flexible* today, so she gets flexible terms. Any host who changes a policy silently rewrites every booking already made.', 'Two smaller bugs ride along: the hours are counted to midnight UTC instead of the guest’s real check-in moment in the property’s timezone (scene 2), and `$paid * 0.5` is a float again (scene 1). And the rules are a `match` inside a controller, so they can’t be tested without an HTTP request.'],
+          after: ['The rules themselves are right. The input is wrong: the policy comes from the **property**, read at the moment of cancelling. The guest agreed to *strict* in May; the property says *flexible* today, so she gets flexible terms. Any host who changes a policy silently rewrites every booking already made.', 'Two smaller bugs ride along: the hours are counted to midnight UTC instead of the guest’s real check-in moment in the property’s timezone (scene 2), and `$paid * 0.5` is a float again (scene 1). And the rules are a `match` inside a controller, so they can’t be tested without an HTTP request.'],
         },
       ],
     },
     {
       title: 'The fix, part 1: the policy is part of the booking',
-      text: ['The guest agreed to the policy that was shown when they booked, so the booking keeps a **copy**, made once, at booking time. The property’s setting only decides the terms of **new** bookings. Bookings made before policies existed get `null`, on purpose.'],
+      text: ['The guest agreed to the policy that was shown when they booked, so the booking keeps a **copy**, made once, at booking time. The property’s setting only decides the terms of **new** bookings. Bookings whose terms nobody can prove get `null`, on purpose.'],
       blocks: [
         {
           text: ['The property’s column was added last month with the first refund code. If your app doesn’t have it yet, this is it:'],
-          path: 'database/migrations/2026_01_20_000001_add_cancellation_policy_to_properties_table.php',
+          path: 'database/migrations/2024_05_06_000001_add_cancellation_policy_to_properties_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -79,12 +79,13 @@ return new class extends Migration
 };`,
         },
         {
-          text: ['The booking’s copy:'],
-          path: 'database/migrations/2026_02_05_000001_add_cancellation_policy_to_bookings_table.php',
+          text: ['The booking’s copy. Existing bookings are filled in only where the answer is certain: made after policies existed, on a property nobody has edited since. For the rest (older bookings, and every booking like the incident’s, where the host changed something afterwards) the column stays `null`:'],
+          path: 'database/migrations/2024_06_06_000001_add_cancellation_policy_to_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
@@ -92,8 +93,14 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('bookings', function (Blueprint $table) {
-            $table->string('cancellation_policy')->nullable();   // copied at booking time; null on older bookings
+            $table->string('cancellation_policy')->nullable();   // copied at booking time; null when nobody can prove the terms
         });
+
+        DB::table('bookings')
+            ->join('properties', 'properties.id', '=', 'bookings.property_id')
+            ->where('bookings.created_at', '>=', '2024-05-06')                 // the day properties got a policy
+            ->whereColumn('properties.updated_at', '<', 'bookings.created_at')  // untouched since: today's policy is the one the guest saw
+            ->update(['bookings.cancellation_policy' => DB::raw('properties.cancellation_policy')]);
     }
 };`,
         },
@@ -386,7 +393,7 @@ enum CancellationPolicy: string
     {
       title: 'The fix, part 3: a policy that means "no policy"',
       text: [
-        'About 300 bookings from before launch week have no policy. Finance’s rule for them: refund nothing automatically; support decides by hand. The naive way puts `if ($booking->cancellation_policy === null)` in front of every use, and the first place that forgets it crashes or, worse, falls into an `else` like the one above.',
+        'About 300 bookings have no policy: made before policies existed, or on a property that was edited since, so nobody can say which terms the guest was shown. Finance’s rule for them: refund nothing automatically; support decides by hand. The naive way puts `if ($booking->cancellation_policy === null)` in front of every use, and the first place that forgets it crashes or, worse, falls into an `else` like the one above.',
         'Instead, "no policy" becomes a policy of its own: an object with the same interface that **does nothing**. Callers never check for null, because there is no null to check.',
       ],
       blocks: [
@@ -542,6 +549,7 @@ class CancelBookingController extends Controller
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -551,6 +559,10 @@ use Illuminate\Support\Facades\Route;
 Route::get('/v1/properties/{property}/quote', QuoteController::class);   // public: guests aren't logged in
 
 Route::post('/v1/properties/{property}/bookings', [BookingController::class, 'store'])
+    ->middleware('auth:sanctum')
+    ->can('createBooking', 'property');
+
+Route::post('/v1/properties/{property}/offers', CustomOfferController::class)   // a host prices an offer for one guest
     ->middleware('auth:sanctum')
     ->can('createBooking', 'property');
 

@@ -118,7 +118,7 @@ function page({ title, description, url, prefix, pageId, type, jsonld, main }) {
 <meta property="og:image" content="${SITE}assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="${BRAND}: advanced Laravel in 7 days, one PMS, 52 production incidents">
+<meta property="og:image:alt" content="${BRAND}: advanced Laravel in 7 days, one PMS, 54 production incidents">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(title)}">
@@ -227,10 +227,10 @@ ${inc.messages.map(([who, text]) => `<p class="inc-msg"><span class="inc-who">${
 }
 
 // "You just wrote the X pattern": the name comes after the reader has seen why the code needed it.
-function revealHtml(r) {
+function revealHtml(r, id = 'pattern') {
   const names = r.names;
   const heading = names.length === 1 ? `You just wrote the ${esc(names[0])} pattern` : `You just met ${names.map(esc).join(', ').replace(/, ([^,]*)$/, ' and $1')}`;
-  return `<section class="reveal" id="pattern"><h2>${heading}</h2>
+  return `<section class="reveal" id="${id}"><h2>${heading}</h2>
 ${(r.rules || []).map(([name, rule]) => `<p class="rule"><span>${esc(name)}</span>${inline(rule)}</p>`).join('')}
 ${paras(r.text)}
 ${r.drawing ? drawingHtml(names[0], r.drawing) : ''}
@@ -266,7 +266,7 @@ function minutesOf(body) {
     for (const [k, v] of Object.entries(o)) if (k !== 'code' && k !== 'prev') walk(v, inTests || k === 'tests');
   };
   walk(body, false);
-  return Math.max(5, Math.round((words / 200 + lines / 20) / 5) * 5);   // to the nearest 5 minutes
+  return Math.max(5, Math.round((words / 180 + lines / 12) / 5) * 5);   // careful reading, to the nearest 5 minutes
 }
 const duration = m => m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
 
@@ -289,7 +289,7 @@ function sceneHtml(scene, body, prev, next) {
   toc.push(...after.filter(sec => sec.id).map(sec => [sec.id, sec.title]));
   if (body.laravel) toc.push(['laravel', body.laravel.title || 'Laravel does the same']);
   if (body.tests) toc.push(['tests', 'Tests']);
-  for (const f of followups) toc.push([f.id, f.title], ...f.sections.filter(sec => sec.id).map(sec => [sec.id, sec.title, true]));
+  for (const f of followups) toc.push([f.id, f.title], ...f.sections.filter(sec => sec.id).map(sec => [sec.id, sec.title, true]), ...(f.reveal ? [[`${f.id}-pattern`, 'The pattern', true]] : []));
   if (REMEMBER[scene.n]) toc.push(['remember', 'Remember']);
   const s = [`<header class="chead">
 <p class="crumbs"><a href="../">Course</a> › Day ${day.n} · ${esc(day.title)} › ${sceneLabel(scene)} of ${TOTAL} · ${duration(minutesOf(body))}</p>
@@ -321,6 +321,7 @@ function followupHtml(f) {
     sectionHtml({ id: f.id, title: f.title, text: f.text, blocks: [], kind: 'part' }),
     incidentHtml(f.incident),
     ...withHow(f.sections.map(sectionHtml), f.sections, f.howItWorks),
+    f.reveal ? revealHtml(f.reveal, `${f.id}-pattern`) : '',
     f.laravel ? sectionHtml({ kind: 'laravel', title: f.laravel.title || 'Laravel does the same', ...f.laravel }) : '',
     f.tests ? testsHtml(f.tests, `${f.id}-tests`) : '',
   ].join('\n');
@@ -332,7 +333,7 @@ function outsideHtml(body) {
   const parts = body.parts.map(part => [
     sectionHtml({ id: part.id, title: part.title, text: part.text, blocks: [], kind: 'part' }),
     ...part.sections.map(sectionHtml),
-    revealHtml(part.reveal),
+    revealHtml(part.reveal, `${part.id}-pattern`),
     part.tests ? `<section class="tests"><details><summary><span>Tests</span><small>${esc(part.tests.summary)}</small></summary>
 <div class="testbody"><div class="blocks">${blocksHtml(part.tests.blocks)}</div></div></details></section>` : '',
   ].join('\n')).join('\n');
@@ -376,9 +377,9 @@ function hubHtml() {
   }).join('');
 
   return `<section class="hero">
-<p class="eyebrow">Advanced Laravel, in 7 days</p>
-<h1>One rental platform, 52 production incidents</h1>
-<p class="intro">Follow Nordic Stays, a vacation-rental property management system, from its first booking to its busiest day. Every scene starts with something breaking in production. You read the broken code, fix it the way a senior Laravel team would, and see the pattern and the framework internals behind the fix.</p>
+<p class="eyebrow">Advanced Laravel 13 and PHP 8.4, in 7 days</p>
+<h1>One rental platform, 54 production incidents</h1>
+<p class="intro">Follow Nordic Stays, a vacation-rental property management system, from its first booking to its busiest day. Every scene starts with something breaking in production. You read the broken code, fix it the way a senior Laravel team would, and see the design pattern, the framework internals and the scaling lesson behind the fix.</p>
 <p class="cta"><a class="btn" href="${FOUNDATION.slug}/" data-umami-event="Start course">Start here</a></p>
 </section>
 <section class="how" aria-label="How each scene works">
@@ -388,7 +389,7 @@ function hubHtml() {
 <div><b>4. The name</b>The pattern you just wrote, how Laravel uses it, then the tests, folded.</div>
 </section>
 <section id="chapters" class="course"><h2>The story</h2>
-<p class="hint">One and a half to three hours a day, tests not included. ${ready.length} of ${TOTAL} scenes are published. You should already know Laravel.</p>
+<p class="hint">Two to four hours of careful reading a day, tests not included; about twice that if you type and run the code. ${ready.length} of ${TOTAL} scenes are published. You should already know Laravel.</p>
 <a class="crow found" href="${FOUNDATION.slug}/"><span class="cn">0</span><span class="ct">${esc(FOUNDATION.title)}<small>${inline(FOUNDATION.learn)}</small></span><span class="cs go">Read</span></a>
 ${days}
 <section class="day" id="end"><h3><span>After Day 7</span>${esc(OUTSIDE.title)}</h3><p class="hint">Patterns a Laravel PMS doesn’t need, built for real on their own, so you know them when you meet them.</p>
@@ -402,9 +403,9 @@ for (const entry of readdirSync(ROOT)) {
   if (/^\d\d-/.test(entry) && existsSync(join(ROOT, entry, 'index.html'))) rmSync(join(ROOT, entry), { recursive: true, force: true });
 }
 
-const hubDescription = `An advanced Laravel course told as one story: a vacation-rental PMS from launch to scale in 52 production incidents, with the design patterns, framework internals and engineering behind each fix, in 7 days.`;
+const hubDescription = `An advanced Laravel course told as one story: a vacation-rental PMS from launch to scale in 54 production incidents, with the design patterns, framework internals and engineering behind each fix, in 7 days.`;
 writeFileSync(join(ROOT, 'index.html'), page({
-  title: 'Advanced Laravel in 7 Days: One PMS, 52 Production Incidents | Pattern Playbook',
+  title: 'Advanced Laravel in 7 Days: One PMS, 54 Production Incidents | Pattern Playbook',
   description: hubDescription,
   url: SITE, prefix: '', pageId: 'hub', type: 'website',
   jsonld: {
@@ -412,7 +413,7 @@ writeFileSync(join(ROOT, 'index.html'), page({
     '@graph': [
       { ...website, description: hubDescription, author: person },
       {
-        '@type': 'Course', name: 'Advanced Laravel in 7 days: one PMS, 52 production incidents', description: hubDescription, url: SITE,
+        '@type': 'Course', name: 'Advanced Laravel in 7 days: one PMS, 54 production incidents', description: hubDescription, url: SITE,
         inLanguage: 'en', provider: person, isAccessibleForFree: true, educationalLevel: 'Advanced',
         teaches: PATTERNS.map(p => p.name),
         hasCourseInstance: { '@type': 'CourseInstance', courseMode: 'online', courseWorkload: 'PT16H' },

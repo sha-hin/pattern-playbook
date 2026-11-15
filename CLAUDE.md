@@ -25,7 +25,7 @@
 | 32 | The calendar didn’t update when Airbnb booked | Broadcast fired only from the website’s controller, not from channel imports, and before commit |
 | 33 | Two co-hosts sent the same guest different check-in times | The inbox loads once; no presence, no live messages, and the server accepts a reply written without seeing a teammate’s (no pattern) |
 | 34 | The properties page takes 4 seconds | Queries inside a resource, once per property (N+1); strict mode missed it because dev and tests had one property, and query-builder calls are never flagged (no pattern) |
-| 35 | Prices went up at 09:00, guests paid the old ones until 10:00 | The quote is cached inline for an hour and a price change never invalidates it (Proxy: a caching proxy with versioned keys). Follow-up: one Redis with `allkeys-lru` for cache, queue, sessions and locks evicts sessions, delayed jobs and the price versions |
+| 35 | Prices went up at 09:00, guests paid the old ones until 10:00 | The quote is cached inline for an hour and a price change never invalidates it (Proxy: a caching proxy with versioned keys). Follow-up: one Redis with `allkeys-lru` for cache, queue, sessions and locks evicts sessions, locks and the price versions |
 | 36 | Booking saved, the partner never heard about it | The event is published after commit; the process died between the two (Transactional Outbox) |
 | 37 | The mobile app retried and booked twice | A timeout made the app retry a POST that had already succeeded (Chain of Responsibility, Pipeline: an Idempotency-Key middleware) |
 | 38 | A partner’s nightly sync missed bookings | The changes endpoint uses offset pages over rows that move while they are read; the cursor fix changes the response shape, so it ships as `/api/v2` (no pattern) |
@@ -36,7 +36,7 @@
 | 43 | Meilisearch restarted, search returned 500 for ten minutes | Search moved to Meilisearch and the controller calls it directly, with no fallback (Repository). Follow-up: `scout:flush` + `scout:import` on the live index |
 | 44 | Adding a column locked bookings for 20 minutes | An instant ALTER waited for the metadata lock behind a 25-minute report on the primary, and every booking query queued behind it. Follow-up: one 31-million-row DELETE puts the replica 40 minutes behind |
 | 45 | Deployed at 14:00, workers ran old code until 16:00 | The deploy script never ran `horizon:terminate`. Follow-up: Reverb on two servers without Redis scaling |
-| 46 | Stuck queue, a worker eating memory | A long-running worker keeps every model it loaded in a static array |
+| 46 | Stuck queue, a worker eating memory | A long-running worker keeps every calendar it built in a static array |
 | 47–49 | Onboarding, interview, code review | No incident needed; the code under review has real bugs only. The interview covers sharding as a design question, never as an invented incident |
 
 ## Follow-up parts

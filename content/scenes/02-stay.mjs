@@ -13,7 +13,7 @@ export default {
   sections: [
     {
       title: 'The broken code',
-      text: ['Monday’s release turned the dates into the exact moments of arrival and departure, stored them, and counted the nights between them. The whole file, after that release:'],
+      text: ['Monday’s release turned the dates into the exact moments of arrival and departure, stored them in UTC, and counted the nights between them. The whole file, after that release:'],
       blocks: [
         {
           path: 'app/Http/Controllers/BookingController.php (before)',
@@ -52,8 +52,8 @@ class BookingController extends Controller
 
         $booking = new Booking($data);
         $booking->property_id = $property->id;
-        $booking->check_in = $arrival->utc();                          // a date stored as a moment
-        $booking->check_out = $departure->utc();
+        $booking->check_in = $arrival->startOfDay()->utc();            // "we store everything in UTC": a date, moved like a moment
+        $booking->check_out = $departure->startOfDay()->utc();
         $booking->status = BookingStatus::Pending;
         $booking->total = $property->nightly_rate->times($nights);   // Money(45030, EUR): integers all the way
         $booking->save();
@@ -67,10 +67,10 @@ class BookingController extends Controller
           lang: 'shell',
           code: String.raw`> $arrival->diffInDays($departure)            // 1 July 15:00 → 5 July 11:00
 = 3.8333333333333
-> CarbonImmutable::parse('2027-07-01 00:00', 'Europe/Copenhagen')->utc()
+> $arrival->startOfDay()->utc()                // the start of 1 July in Copenhagen
 = 2027-06-30 22:00:00`,
           after: [
-            '**Two bugs, one cause.** From 15:00 on the 1st to 11:00 on the 5th is 3 days and 20 hours, and `(int)` drops the 20 hours. And a date at midnight in Copenhagen is 22:00 the *day before* in UTC, so the booking page shows 30 June.',
+            '**Two bugs, one cause.** From 15:00 on the 1st to 11:00 on the 5th is 3 days and 20 hours, and `(int)` drops the 20 hours. And the start of 1 July in Copenhagen is 22:00 the *day before* in UTC, so the `check_in` date column gets 30 June, and the booking page shows it.',
             'The cause: **a stay is not two moments. It is two calendar dates.** "1 to 5 July" is four nights whatever the clock says, in any timezone.',
           ],
         },

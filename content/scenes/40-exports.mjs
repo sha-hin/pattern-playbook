@@ -133,7 +133,7 @@ class TaxExportController extends Controller
 }`,
           after: [
             'The `$account` parameter is right there and never used. Every export repeats the same steps (validate the dates, scope to the account, read, write a header, write rows, stream), and each copy is a chance to drop one. Tax dropped the most important.',
-            'All three also call `->get()`. For Hygge Homes’ three years of bookings that is 60,000 models in memory before the first line is written; the occupancy export already fails with "Allowed memory size exhausted" for them.',
+            'All three also call `->get()`. For Hygge Homes’ three years of bookings, imported when they joined, that is 60,000 models in memory before the first line is written; the occupancy export already fails with "Allowed memory size exhausted" for them.',
           ],
         },
         {
@@ -367,6 +367,7 @@ class ExportController extends Controller
         },
         {
           title: 'Exports are owners only',
+          text: ['The old routes had no role check at all: any member of the account, a cleaner included, could download its payouts. That is closed here, with the rest:'],
           path: 'app/Policies/AccountPolicy.php',
           code: String.raw`<?php
 
@@ -404,10 +405,12 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\ExportController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PropertyController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\SearchController;
@@ -428,38 +431,41 @@ Route::get('/v1/search', SearchController::class);
 // Everything a host does: logged in, inside one current account, limited per token, every id checked by a policy,
 // and each route names what an integration token must be allowed to do (scene 39). Retries are answered once.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class, Idempotent::class])->prefix('v1')->group(function (): void {
-    Route::get('/properties', [PropertyController::class, 'index'])->middleware('token-can:properties:read');             // the current account's properties
-    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('token-can:bookings:write');
-    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('token-can:properties:write');
-    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
-    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
+    Route::get('/properties', [PropertyController::class, 'index'])->middleware('abilities:properties:read');             // the current account's properties
+    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('abilities:bookings:write');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property')->middleware('abilities:bookings:write');   // a host prices an offer for one guest
+    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('abilities:properties:write');
+    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
+    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
 
-    Route::get('/bookings', [BookingController::class, 'index'])->middleware('token-can:bookings:read');
+    Route::get('/bookings', [BookingController::class, 'index'])->middleware('abilities:bookings:read');
     Route::get('/bookings/changes', BookingChangesController::class)               // before {booking}: "changes" is not an id
-        ->middleware(['token-can:bookings:read', Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes']);
-    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('token-can:bookings:read');
-    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('token-can:messages:read');   // owners and co-hosts: not cleaners
-    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('token-can:messages:write');
+        ->middleware(['abilities:bookings:read', Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes']);
+    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('abilities:bookings:read');
+    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('abilities:messages:read');   // owners and co-hosts: not cleaners
+    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('abilities:messages:write');
 
-    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('token-can:team:write');         // invite someone to the current account
-    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('token-can:team:write');
+    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('abilities:team:write');         // invite someone to the current account
+    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('abilities:team:write');
 
-    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('token-can:templates:write');
+    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('abilities:templates:write');
 
-    Route::get('/exports/{type}', ExportController::class)->middleware('token-can:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+    Route::put('/me/notifications', NotificationSettingsController::class)->middleware('abilities:*');   // how this user wants alerts: mail, SMS or both
 
-    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('token-can:*');            // a limited token can't mint tokens
-    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('token-can:*');
+    Route::get('/exports/{type}', ExportController::class)->middleware('abilities:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+
+    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('abilities:*');            // a limited token can't mint tokens
+    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('abilities:*');
 });
 
 // v2: only what changed in a breaking way. Everything else stays on v1, which is not going away.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class])->prefix('v2')->group(function (): void {
-    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('token-can:bookings:read');
+    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('abilities:bookings:read');
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -505,7 +511,7 @@ enum TokenAbility: string
     points: [
       '`download()` is the template method: scope, filter, header, chunked rows, stream. It is `final`, so the rules every export must follow live in one place.',
       '`name()`, `filter()`, `headers()` and `row()` are the steps left open. A fourth export (cleanings per cleaner, say) is one small class with those four methods.',
-      'The base class decides **what an export is given**: a query that already belongs to the account. The safest step to leave open is one that can only narrow what it receives.',
+      'The base class decides **what an export is given**: a query that already belongs to the account. The safest step to leave open is one that receives a query already limited to the account and only adds conditions to it. One word can still undo that: a top-level `orWhere()` in a subclass widens the query again, so the filters here use `where` and `whereHas` only, and that word is what a reviewer looks for.',
     ],
     whenNot: [
       'When the "steps" are a single call: a base class with one abstract method is just an interface with extra coupling.',

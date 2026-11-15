@@ -1,7 +1,7 @@
 // Scene 3 · Active Record: the booking endpoint.
 
 export default {
-  description: 'A 200-line booking controller returned 500 on double bookings and let any user book any property. Split it into a Form Request, a Policy, an action and a Resource, and see why Eloquent’s Active Record is the right home for it.',
+  description: 'A booking controller that did everything itself returned 500 on double bookings and let any user book any property. Split it into a Form Request, a Policy, an action and a Resource, and see why Eloquent’s Active Record is the right home for it.',
   incident: {
     channel: '#bugs',
     when: 'Wednesday 11:05',
@@ -104,7 +104,7 @@ class PropertyPolicy
         },
         {
           title: '3. What a valid request looks like: the Form Request',
-          text: ['Bad input never reaches the business code: Laravel answers **422** with the errors. `stay()` hands the rest of the app scene 2’s value object instead of two strings.'],
+          text: ['Bad input never reaches the business code: Laravel answers **422** with the errors. `stay()` hands the rest of the app scene 2’s value object instead of two strings.', 'The rule this course follows from here on: a Form Request earns its own file when it has work of its own, such as an `after()` hook, an `authorize()`, or a method the rest of the code calls, like `stay()`. A few plain field rules that one controller uses stay in that controller, as `$request->validate([...])`: same 422, one file less.'],
           path: 'app/Http/Requests/StoreBookingRequest.php',
           code: String.raw`<?php
 

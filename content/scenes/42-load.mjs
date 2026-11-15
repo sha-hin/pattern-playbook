@@ -52,7 +52,7 @@ export default function () {
         {
           path: 'terminal',
           lang: 'shell',
-          code: String.raw`k6 run -e BASE_URL=https://staging.nordicstays.com loadtests/search.js`,
+          code: String.raw`k6 run -e BASE_URL=https://staging.nordicstays.dk loadtests/search.js`,
         },
         {
           table: [
@@ -100,7 +100,7 @@ ORDER BY name LIMIT 50;`,
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_05_03_000001_add_city_index_to_properties_table.php',
+          path: 'database/migrations/2027_06_20_000001_add_city_index_to_properties_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -311,8 +311,8 @@ use App\Models\Property;
 use Illuminate\Support\Facades\DB;
 
 it('finds the properties of a city through the index, already sorted', function () {
-    Property::factory()->count(30)->create(['city' => 'Copenhagen']);
-    Property::factory()->count(30)->create(['city' => 'Aarhus']);
+    Property::factory()->count(10)->create(['city' => 'Copenhagen']);
+    Property::factory()->count(200)->create(['city' => 'Aarhus']);                // one city in twenty: a full scan must look worse than the index
     DB::statement('ANALYZE TABLE properties');                                  // fresh statistics, like a production table has
 
     $search = Property::query()
@@ -340,14 +340,14 @@ it('finds the properties of a city through the index, already sorted', function 
         channel: '#incidents',
         when: 'Sunday 21:10',
         messages: [
-          ['Monitoring', '**p99 = 3.1 s at 20:55:00, 21:00:00 and 21:05:00**, for about 15 seconds each time. In between: 140 ms. Replica CPU 100% during each spike.'],
-          ['Karim · developer', 'Exactly every five minutes, on the minute. That’s a TTL. The front page’s “Free this weekend” block is cached for 300 seconds.'],
+          ['Monitoring', '**p99 = 3.1 s at 20:55:00, 21:00:03 and 21:05:05**, for about 15 seconds each time. In between: 140 ms. Replica CPU 100% during each spike.'],
+          ['Karim · developer', 'Every five minutes, almost to the second. That’s a TTL. The front page’s “Free this weekend” block is cached for 300 seconds.'],
         ],
       },
       sections: [
         {
           title: 'The broken code',
-          text: ['The guest site’s front page shows the ten cities with the most free cottages next weekend. Counting them runs the availability rule (scene 31) over every property, about 2.5 seconds on the replica, so the answer is cached:'],
+          text: ['The guest site’s front page shows the ten cities with the most free cottages next weekend. Counting them runs the availability rule (scene 31) over every property, about 2.5 seconds on the replica, so the answer is cached. Its route is public and sits next to search: `Route::get(\'/v1/popular-destinations\', PopularDestinationsController::class)`.'],
           blocks: [
             {
               path: 'app/Http/Controllers/PopularDestinationsController.php',
@@ -387,7 +387,7 @@ class PopularDestinationsController extends Controller
     }
 }`,
               after: [
-                'At 400 requests a second, the key expires at 21:00:00, and every request in the next 2.5 seconds misses, because the first one hasn’t finished computing yet. That is about **1,000 identical 2.5-second queries** started in the same few seconds, on a replica with 16 cores. The queries queue, take longer, and more requests miss while they do. That is a **cache stampede**: the cache protects the database until the moment it expires, and then it sends it everything at once.',
+                'At 400 requests a second, the key expires at 21:00:03, and every request in the next 2.5 seconds misses, because the first one hasn’t finished computing yet. That is about **1,000 identical 2.5-second queries** started in the same few seconds, on a replica with 16 cores. The queries queue, take longer, and more requests miss while they do. That is a **cache stampede**: the cache protects the database until the moment it expires, and then it sends it everything at once.',
               ],
             },
           ],
@@ -486,7 +486,7 @@ it('serves the old answer while it refreshes, then the new one', function () {
     {
       id: 'cdn',
       title: 'Follow-up, from the postmortem: most of Sunday never needed PHP',
-      text: ['Monday’s postmortem looked at what the 400 requests a second actually were.'],
+      text: ['Monday’s postmortem looked at everything the servers answered on Sunday evening: about 1,400 requests a second, of which the 412 searches were less than a third.'],
       incident: {
         channel: '#postmortem',
         when: 'Monday 09:00',
@@ -553,11 +553,13 @@ use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
 use App\Http\Controllers\ConversationController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\DuplicatePropertyController;
 use App\Http\Controllers\ExportController;
 use App\Http\Controllers\ListingController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\MessageTemplateController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\PopularDestinationsController;
 use App\Http\Controllers\PropertyController;
 use App\Http\Controllers\QuoteController;
@@ -585,38 +587,41 @@ Route::middleware('cache.headers:public;max_age=60;s_maxage=300;stale_while_reva
 // Everything a host does: logged in, inside one current account, limited per token, every id checked by a policy,
 // and each route names what an integration token must be allowed to do (scene 39). Retries are answered once.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class, Idempotent::class])->prefix('v1')->group(function (): void {
-    Route::get('/properties', [PropertyController::class, 'index'])->middleware('token-can:properties:read');             // the current account's properties
-    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('token-can:bookings:write');
-    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('token-can:properties:write');
-    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
-    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('token-can:calendar:write');
+    Route::get('/properties', [PropertyController::class, 'index'])->middleware('abilities:properties:read');             // the current account's properties
+    Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property')->middleware('abilities:bookings:write');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property')->middleware('abilities:bookings:write');   // a host prices an offer for one guest
+    Route::post('/properties/{property}/duplicate', DuplicatePropertyController::class)->can('update', 'property')->middleware('abilities:properties:write');
+    Route::patch('/properties/{property}/stay-rules', StayRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
+    Route::put('/properties/{property}/calendar-rules', CalendarRulesController::class)->can('update', 'property')->middleware('abilities:calendar:write');
 
-    Route::get('/bookings', [BookingController::class, 'index'])->middleware('token-can:bookings:read');
+    Route::get('/bookings', [BookingController::class, 'index'])->middleware('abilities:bookings:read');
     Route::get('/bookings/changes', BookingChangesController::class)               // before {booking}: "changes" is not an id
-        ->middleware(['token-can:bookings:read', Deprecated::class . ':2027-06-03,2027-12-01,/api/v2/bookings/changes']);
-    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('token-can:bookings:read');
-    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('token-can:bookings:write');
-    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('token-can:messages:read');   // owners and co-hosts: not cleaners
-    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('token-can:messages:write');
+        ->middleware(['abilities:bookings:read', Deprecated::class . ':2027-06-15,2027-12-01,/api/v2/bookings/changes']);
+    Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking')->middleware('abilities:bookings:read');
+    Route::patch('/bookings/{booking}/property', [BookingController::class, 'move'])->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/payment', BookingPaymentController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/cancel', CancelBookingController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::patch('/bookings/{booking}/dates', ChangeDatesController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::post('/bookings/{booking}/mark-paid', MarkBookingPaidController::class)->can('update', 'booking')->middleware('abilities:bookings:write');
+    Route::get('/bookings/{booking}/messages', [ConversationController::class, 'index'])->can('update', 'booking')->middleware('abilities:messages:read');   // owners and co-hosts: not cleaners
+    Route::post('/bookings/{booking}/messages', [ConversationController::class, 'store'])->can('update', 'booking')->middleware('abilities:messages:write');
 
-    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('token-can:team:write');         // invite someone to the current account
-    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('token-can:team:write');
+    Route::post('/members', [AccountMemberController::class, 'store'])->middleware('abilities:team:write');         // invite someone to the current account
+    Route::delete('/members/{user}', [AccountMemberController::class, 'destroy'])->middleware('abilities:team:write');
 
-    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('token-can:templates:write');
+    Route::post('/message-templates', [MessageTemplateController::class, 'store'])->middleware('abilities:templates:write');
 
-    Route::get('/exports/{type}', ExportController::class)->middleware('token-can:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+    Route::put('/me/notifications', NotificationSettingsController::class)->middleware('abilities:*');   // how this user wants alerts: mail, SMS or both
 
-    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('token-can:*');            // a limited token can't mint tokens
-    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('token-can:*');
+    Route::get('/exports/{type}', ExportController::class)->middleware('abilities:reports:read');                    // payouts, occupancy, tax; owners only (the controller checks)
+
+    Route::post('/api-tokens', [ApiTokenController::class, 'store'])->middleware('abilities:*');            // a limited token can't mint tokens
+    Route::delete('/api-tokens/{tokenId}', [ApiTokenController::class, 'destroy'])->middleware('abilities:*');
 });
 
 // v2: only what changed in a breaking way. Everything else stays on v1, which is not going away.
 Route::middleware(['auth:sanctum', 'throttle:api', SetCurrentAccount::class])->prefix('v2')->group(function (): void {
-    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('token-can:bookings:read');
+    Route::get('/bookings/changes', BookingChangesV2Controller::class)->middleware('abilities:bookings:read');
 });
 
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
@@ -875,7 +880,7 @@ return [
             {
               table: [
                 ['', 'Before', 'After'],
-                ['Requests reaching PHP', '400/s', '115/s'],
+                ['Requests reaching PHP', '1,400/s', '410/s'],
                 ['CDN hit rate on listings', '—', '94%'],
                 ['A host’s edit visible to guests', 'at once', 'within seconds (purge), at most 15 min if the purge fails'],
               ],

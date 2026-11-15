@@ -19,7 +19,7 @@ export default {
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_16_000001_create_cleaning_tasks_table.php',
+          path: 'database/migrations/2025_10_08_000001_create_cleaning_tasks_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -263,7 +263,6 @@ namespace App\Notifications;
 
 use App\Enums\CleaningTaskStatus;
 use App\Models\CleaningTask;
-use App\Notifications\Channels\SmsChannel;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -280,9 +279,7 @@ class TurnoverChanged extends Notification implements ShouldQueue
     /** @return list<string> */
     public function via(object $notifiable): array
     {
-        $allowed = ['mail' => 'mail', 'sms' => SmsChannel::class];
-
-        return array_values(array_intersect_key($allowed, array_flip($notifiable->notification_channels ?? ['mail'])));
+        return $notifiable->alertChannels();                              // the user's own choice (scene 25)
     }
 
     public function toMail(object $notifiable): MailMessage
@@ -450,14 +447,18 @@ final class BookingConfirmation
 namespace App\Bookings;
 
 use App\Channels\CalendarSync;
+use App\Enums\BookingChangeStatus;
 use App\Enums\PaymentStatus;
+use App\Jobs\RefundDateChange;
 use App\Messaging\RescheduleGuestMessages;
 use App\Models\Booking;
 use App\Models\BookingChange;
 use App\Models\Property;
+use App\Money\Money;
 use App\Payments\PaymentGateway;
 use App\Pricing\LineItem;
 use App\Pricing\PriceQuoter;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 final readonly class ChangeBookingDates
@@ -487,6 +488,7 @@ final readonly class ChangeBookingDates
             $quote = $this->quoter->quote($booking->property, $newStay);
             $difference = $quote->total()->add($booking->total->negate());
 
+            $oldCheckIn = $booking->stay->checkInAt($booking->property);
             $booking->stay = $newStay;                                  // the nights are ours from now on
             $booking->total = $quote->total();
             $booking->save();
@@ -499,7 +501,8 @@ final readonly class ChangeBookingDates
             $this->calendar->bookingChanged($booking);                  // the fix: channels and the cleaning follow too
 
             if ($difference->amount <= 0) {
-                $change->forceFill(['status' => 'settled'])->save();    // a shorter stay: refunds go through scene 10's job
+                $change->forceFill(['status' => BookingChangeStatus::Settled])->save();   // nothing to collect
+                $this->refundGivenUpNights($booking, $change, $difference->negate(), $oldCheckIn);
                 return null;
             }
 
@@ -512,6 +515,27 @@ final readonly class ChangeBookingDates
             return $intent['client_secret'];
         });
     }
+
+    /** Nights given up are refunded like a cancellation of those nights: by the booking's own policy (scene 10). */
+    private function refundGivenUpNights(Booking $booking, BookingChange $change, Money $givenUp, CarbonImmutable $oldCheckIn): void
+    {
+        $payment = $booking->payments()
+            ->where('status', PaymentStatus::Succeeded)
+            ->whereNotNull('provider_payment_id')
+            ->latest('id')
+            ->first();
+
+        if ($givenUp->amount === 0 || $payment === null) {
+            return;                                                     // nothing paid by card: support handles it by hand
+        }
+
+        $hours = (int) floor(now()->diffInHours($oldCheckIn, false));    // measured from the stay the guest booked
+        $refund = $booking->refundPolicy()->refundFor($givenUp, $hours);
+
+        if ($refund->amount > 0) {
+            RefundDateChange::dispatch($payment, $change, $refund)->afterCommit();
+        }
+    }
 }`,
         },
         {
@@ -521,6 +545,7 @@ final readonly class ChangeBookingDates
 namespace App\Bookings;
 
 use App\Channels\CalendarSync;
+use App\Enums\BookingChangeStatus;
 use App\Messaging\RescheduleGuestMessages;
 use App\Models\Booking;
 use App\Models\BookingChange;
@@ -539,7 +564,7 @@ final readonly class RevertBookingChange
         DB::transaction(function () use ($change): void {
             $change = BookingChange::whereKey($change->id)->lockForUpdate()->firstOrFail();
 
-            if ($change->status !== 'pending') {
+            if ($change->status !== BookingChangeStatus::Pending) {
                 return;                                                 // already settled or reverted: a repeated webhook
             }
 
@@ -548,7 +573,7 @@ final readonly class RevertBookingChange
             $this->reschedule->handle($booking);
             $this->calendar->bookingChanged($booking);                  // the old dates go back to the channels and the cleaner
 
-            $change->forceFill(['status' => 'reverted'])->save();
+            $change->forceFill(['status' => BookingChangeStatus::Reverted])->save();
         });
     }
 }`,

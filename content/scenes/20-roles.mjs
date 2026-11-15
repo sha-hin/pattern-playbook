@@ -1,13 +1,12 @@
-// Scene 20 · Roles inside an account: policies, Gate::before, invitations with signed URLs. No new pattern.
+// Scene 20 · Roles inside an account: policies and Gate::before. Follow-up: invitations with signed URLs. No new pattern.
 
 export default {
-  description: 'A cleaner could see what every guest paid, and co-hosts were invited by sharing the owner’s password. Fix it in Laravel with role-based policies, conditional resource fields, Gate::before for account owners, invitations through temporary signed URLs, and safe member removal.',
+  description: 'A cleaner could see what every guest paid, because every member of an account saw everything. Fix it in Laravel with role-based policies, conditional resource fields and Gate::before for account owners. Then, the same afternoon: a co-host who logs in with the owner’s password, fixed with invitations through temporary signed URLs and safe member removal.',
   incident: {
     channel: '#support',
     when: 'Tuesday 10:30',
     messages: [
       ['Ahmed · host', 'My cleaner just asked why the guests in the Lake Cabin pay €1,105 and she gets €40 a turnover. She saw it in the booking screen. How?'],
-      ['Mona · support', 'Also: Ahmed added his co-host by giving her **his own password**, because there’s no way to invite anyone.'],
     ],
   },
   sections: [
@@ -23,14 +22,13 @@ export default {
 // the policy: "may see it" means "is a member", whatever the role
 public function view(User $user, Booking $booking): Response { /* member of the account? */ }`,
           after: [
-            'Scene 19 answered "which **account** may see this?". Inside an account there are roles (owner, co-host, cleaner, from the [foundation](F#enum-membership-role)), and the code ignores them: a cleaner needs dates and the number of guests, not money.',
-            'And with no invitations, the only way to add a co-host was to share a login: no record of who did what, and no way to remove her without changing the owner’s password.',
+            'Scene 19 answered "which **account** may see this?". Inside an account there are roles (owner, co-host, cleaner, from the [foundation](F#enum-membership-role)), and the code ignores them: a cleaner needs dates and the number of guests, not money.'
           ],
         },
       ],
     },
     {
-      title: 'The fix, part 1: what each role may do',
+      title: 'The fix: what each role may do',
       blocks: [
         {
           table: [
@@ -175,15 +173,61 @@ class AppServiceProvider extends ServiceProvider
         },
       ],
     },
+  ],
+  tests: {
+    summary: 'Each role sees what it should, and owners get through via Gate::before',
+    blocks: [
+      {
+        path: 'tests/Feature/RolesTest.php',
+        code: String.raw`<?php
+
+use App\Accounts\RemoveMember;
+use App\Enums\MembershipRole;
+use App\Models\Booking;
+
+beforeEach(fn () => $this->booking = Booking::factory()->create());
+
+it('shows money to owners and co-hosts, never to cleaners', function (MembershipRole $role, bool $seesTotal) {
+    $response = $this->actingAs(hostOf($this->booking->property, $role))->getJson("/api/v1/bookings/{$this->booking->id}")->assertOk();
+
+    $seesTotal ? $response->assertJsonPath('data.total.amount', 45_000) : $response->assertJsonMissingPath('data.total');
+})->with([
+    [MembershipRole::Owner, true],
+    [MembershipRole::CoHost, true],
+    [MembershipRole::Cleaner, false],
+]);
+
+it('never lets an account lose its last owner', function () {
+    $owner = hostOf($this->booking->property);
+
+    app(RemoveMember::class)->handle($this->booking->property->account, $owner);
+})->throws(LogicException::class, 'at least one owner');`,
+      },
+    ],
+  },
+  followups: [
     {
-      title: 'The fix, part 2: invitations, not shared passwords',
-      text: [
-        'An owner invites an email address with a role. The invitee gets a link that only works for 7 days and can’t be edited: a **signed URL**. Accepting requires being logged in as that email address, so a forwarded link is useless to anyone else.',
-      ],
-      blocks: [
+      id: 'invitations',
+      title: 'Follow-up, the same afternoon: a co-host who logs in as the owner',
+      text: ['With roles in place, support looked at who was actually logging in to Ahmed’s account.'],
+      incident: {
+        channel: '#support',
+        when: 'Tuesday 14:10',
+        messages: [
+          ['Mona · support', 'Ahmed’s co-host still sees every payout. She logs in with **his** password, because there is no way to invite anyone, so for us she *is* the owner.'],
+          ['Karim · developer', 'And when she stops working for him, the only way to lock her out is for Ahmed to change his own password.'],
+        ],
+      },
+      sections: [
         {
-          path: 'database/migrations/2026_04_06_000001_create_account_invitations_table.php',
-          code: String.raw`<?php
+          title: 'The fix, part 1: invitations, not shared passwords',
+          text: [
+            'An owner invites an email address with a role. The invitee gets a link that only works for 7 days and can’t be edited: a **signed URL**. Accepting requires being logged in as that email address, so a forwarded link is useless to anyone else.',
+          ],
+          blocks: [
+            {
+              path: 'database/migrations/2025_04_08_000001_create_account_invitations_table.php',
+              code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
@@ -206,10 +250,10 @@ return new class extends Migration
         });
     }
 };`,
-        },
-        {
-          path: 'app/Accounts/InviteMember.php',
-          code: String.raw`<?php
+            },
+            {
+              path: 'app/Accounts/InviteMember.php',
+              code: String.raw`<?php
 
 namespace App\Accounts;
 
@@ -244,11 +288,11 @@ final class InviteMember
         return $invitation;
     }
 }`,
-        },
-        {
-          text: ['The invitation model:'],
-          path: 'app/Models/AccountInvitation.php',
-          code: String.raw`<?php
+            },
+            {
+              text: ['The invitation model:'],
+              path: 'app/Models/AccountInvitation.php',
+              code: String.raw`<?php
 
 namespace App\Models;
 
@@ -274,11 +318,11 @@ class AccountInvitation extends Model
         return $this->belongsTo(Account::class);
     }
 }`,
-        },
-        {
-          title: 'The email',
-          path: 'app/Mail/InvitationMail.php',
-          code: String.raw`<?php
+            },
+            {
+              title: 'The email',
+              path: 'app/Mail/InvitationMail.php',
+              code: String.raw`<?php
 
 namespace App\Mail;
 
@@ -307,12 +351,27 @@ class InvitationMail extends Mailable
         return new Content(markdown: 'mail.invitation');      // shows the role and a button to $url
     }
 }`,
-        },
-        {
-          title: 'Accepting',
-          text: ['The `signed` middleware rejects an edited or expired link with a 403 before this code runs. The rest are the checks a signature can’t do.'],
-          path: 'app/Http/Controllers/AcceptInvitationController.php',
-          code: String.raw`<?php
+            },
+            {
+              path: 'resources/views/mail/invitation.blade.php',
+              lang: 'xml',
+              code: String.raw`<x-mail::message>
+# You're invited to {{ $account->name }}
+
+You have been invited to help run {{ $account->name }} on Nordic Stays as **{{ str($role->value)->headline() }}**.
+
+<x-mail::button :url="$url">
+Accept the invitation
+</x-mail::button>
+
+The link works once, for seven days, and only for this email address.
+</x-mail::message>`,
+            },
+            {
+              title: 'Accepting',
+              text: ['The `signed` middleware rejects an edited or expired link with a 403 before this code runs. The rest are the checks a signature can’t do.'],
+              path: 'app/Http/Controllers/AcceptInvitationController.php',
+              code: String.raw`<?php
 
 namespace App\Http\Controllers;
 
@@ -339,11 +398,11 @@ class AcceptInvitationController extends Controller
         return redirect('/dashboard');
     }
 }`,
-        },
-        {
-          text: ['Its route is a web route, because the invitee clicks it in an email and arrives in a browser:'],
-          path: 'routes/web.php',
-          code: String.raw`<?php
+            },
+            {
+              text: ['Its route is a web route, because the invitee clicks it in an email and arrives in a browser:'],
+              path: 'routes/web.php',
+              code: String.raw`<?php
 
 use App\Http\Controllers\AcceptInvitationController;
 use App\Http\Controllers\PaymentReturnController;
@@ -358,18 +417,18 @@ Route::get('/payments/return', PaymentReturnController::class)->name('payments.r
 Route::get('/invitations/{invitation}/accept', AcceptInvitationController::class)
     ->middleware(['auth', 'signed'])
     ->name('invitations.accept');`,
+            },
+          ],
         },
-      ],
-    },
-    {
-      title: 'The fix, part 3: removing a member',
-      text: [
-        'Removal takes effect on the member’s **next request**: scene 19’s middleware checks the membership every time, so no session or token has to be hunted down. The one rule that needs code is that an account can never lose its last owner.',
-      ],
-      blocks: [
         {
-          path: 'app/Accounts/RemoveMember.php',
-          code: String.raw`<?php
+          title: 'The fix, part 2: removing a member',
+          text: [
+            'Removal takes effect on the member’s **next request**: scene 19’s middleware checks the membership every time, so no session or token has to be hunted down. The one rule that needs code is that an account can never lose its last owner.',
+          ],
+          blocks: [
+            {
+              path: 'app/Accounts/RemoveMember.php',
+              code: String.raw`<?php
 
 namespace App\Accounts;
 
@@ -398,13 +457,13 @@ final class RemoveMember
         });
     }
 }`,
-          after: ['The owners are read with a lock, so two owners removing each other at the same moment can’t both succeed.'],
-        },
-        {
-          title: 'The endpoints',
-          text: ['Inviting and removing are owner-only. The policy says no to everyone, and `Gate::before` from part 1 lets owners through:'],
-          path: 'app/Policies/AccountPolicy.php',
-          code: String.raw`<?php
+              after: ['The owners are read with a lock, so two owners removing each other at the same moment can’t both succeed.'],
+            },
+            {
+              title: 'The endpoints',
+              text: ['Inviting and removing are owner-only. The policy says no to everyone, and `Gate::before` from part 1 lets owners through:'],
+              path: 'app/Policies/AccountPolicy.php',
+              code: String.raw`<?php
 
 namespace App\Policies;
 
@@ -419,11 +478,11 @@ class AccountPolicy
         return false;
     }
 }`,
-        },
-        {
-          text: ['The controller validates, checks the policy and calls the two actions:'],
-          path: 'app/Http/Controllers/AccountMemberController.php',
-          code: String.raw`<?php
+            },
+            {
+              text: ['The controller validates, checks the policy and calls the two actions:'],
+              path: 'app/Http/Controllers/AccountMemberController.php',
+              code: String.raw`<?php
 
 namespace App\Http\Controllers;
 
@@ -463,17 +522,18 @@ class AccountMemberController extends Controller
         return response()->noContent();
     }
 }`,
-        },
-        {
-          text: ['Both routes go in scene 19’s group, so they always act on the current account:'],
-          path: 'routes/api.php',
-          code: String.raw`<?php
+            },
+            {
+              text: ['Both routes go in scene 19’s group, so they always act on the current account:'],
+              path: 'routes/api.php',
+              code: String.raw`<?php
 
 use App\Http\Controllers\AccountMemberController;
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -488,6 +548,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
 
     Route::get('/bookings', [BookingController::class, 'index']);
     Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
@@ -503,20 +564,20 @@ Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->gro
 // Called by Stripe and by the channels, not by a browser. API routes have no CSRF check, which they couldn't pass.
 Route::post('/webhooks/stripe', StripeWebhookController::class);
 Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   // {channel} is the Channel enum: vrbo is a 404`,
+            },
+          ],
         },
       ],
-    },
-  ],
-  laravel: {
-    title: 'Laravel inside: what a signed URL is',
-    text: [
-      'A signed URL is the normal URL plus `expires` and a `signature`: an HMAC of the whole URL made with your `APP_KEY`. Change one character, the invitation id or the expiry, and the signature no longer matches. Nothing is stored in the database.',
-    ],
-    blocks: [
-      {
-        path: 'Illuminate/Routing/UrlGenerator.php (simplified)',
-        fragment: true,
-        code: String.raw`public function hasCorrectSignature(Request $request, $absolute = true, array $ignoreQuery = [])
+      laravel: {
+        title: 'Laravel inside: what a signed URL is',
+        text: [
+          'A signed URL is the normal URL plus `expires` and a `signature`: an HMAC of the whole URL made with your `APP_KEY`. Change one character, the invitation id or the expiry, and the signature no longer matches. Nothing is stored in the database.',
+        ],
+        blocks: [
+          {
+            path: 'Illuminate/Routing/UrlGenerator.php (simplified)',
+            fragment: true,
+            code: String.raw`public function hasCorrectSignature(Request $request, $absolute = true, array $ignoreQuery = [])
 {
     $url = $absolute ? $request->url() : '/' . $request->path();
     $queryString = $this->queryStringWithout($request, ['signature', ...$ignoreQuery]);   // everything but the signature
@@ -533,42 +594,16 @@ public function signatureHasNotExpired(Request $request)
 
     return ! ($expires && Carbon::now()->getTimestamp() > $expires);
 }`,
-        after: ['Rotating `APP_KEY` invalidates every signed link at once, open invitations included. Laravel’s `APP_PREVIOUS_KEYS` keeps old links working during a rotation.'],
+            after: ['Rotating `APP_KEY` invalidates every signed link at once, open invitations included. Laravel’s `APP_PREVIOUS_KEYS` keeps old links working during a rotation.'],
+          },
+        ],
       },
-    ],
-  },
-  tests: {
-    summary: 'Each role sees what it should, owners via Gate::before, and every way an invitation can be misused',
-    blocks: [
-      {
-        path: 'tests/Feature/RolesTest.php',
-        code: String.raw`<?php
-
-use App\Accounts\RemoveMember;
-use App\Enums\MembershipRole;
-use App\Models\Booking;
-
-beforeEach(fn () => $this->booking = Booking::factory()->create());
-
-it('shows money to owners and co-hosts, never to cleaners', function (MembershipRole $role, bool $seesTotal) {
-    $response = $this->actingAs(hostOf($this->booking->property, $role))->getJson("/api/v1/bookings/{$this->booking->id}")->assertOk();
-
-    $seesTotal ? $response->assertJsonPath('data.total.amount', 45_000) : $response->assertJsonMissingPath('data.total');
-})->with([
-    [MembershipRole::Owner, true],
-    [MembershipRole::CoHost, true],
-    [MembershipRole::Cleaner, false],
-]);
-
-it('never lets an account lose its last owner', function () {
-    $owner = hostOf($this->booking->property);
-
-    app(RemoveMember::class)->handle($this->booking->property->account, $owner);
-})->throws(LogicException::class, 'at least one owner');`,
-      },
-      {
-        path: 'tests/Feature/InvitationTest.php',
-        code: String.raw`<?php
+      tests: {
+        summary: 'Every way an invitation can be misused, and an account never loses its last owner',
+        blocks: [
+          {
+            path: 'tests/Feature/InvitationTest.php',
+            code: String.raw`<?php
 
 use App\Accounts\InviteMember;
 use App\Enums\MembershipRole;
@@ -604,8 +639,10 @@ it('refuses an edited link, an expired link, and someone else', function (string
     $this->actingAs($user)->get($url)->assertForbidden();
     expect($user->fresh()->roleIn($this->property->account_id))->toBeNull();
 })->with(['edited', 'expired', 'someone else']);`,
+          },
+        ],
       },
-    ],
-  },
+    },
+  ],
   next: 'Everyone sees exactly what their role allows. Wednesday: a guest in New Zealand gets her arrival instructions at 3 in the morning.',
 };

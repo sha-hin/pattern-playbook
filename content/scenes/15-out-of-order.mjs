@@ -37,7 +37,7 @@ $booking->forceFill([/* status, stay, total ... from this message */])->save(); 
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_03_05_000001_add_external_version_to_bookings_table.php',
+          path: 'database/migrations/2024_09_12_000001_add_external_version_to_bookings_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -145,11 +145,11 @@ class ProcessChannelWebhook implements ShouldQueue
     {
     }
 
-    public function handle(ChannelManager $channels): void
+    public function handle(ChannelManager $channels, ImportChannelReservation $import): void
     {
         $reservation = $channels->for(Channel::from($this->webhook->provider))->mapper()->reservation($this->webhook->payload);
 
-        app(ImportChannelReservation::class)->handle($reservation);        // ordered and idempotent: any order, any number of times
+        $import->handle($reservation);                                     // ordered and idempotent: any order, any number of times
 
         $this->webhook->markProcessed();
     }
@@ -568,7 +568,19 @@ it('imports a reservation whose webhook never arrived, and remembers where it st
     expect(Booking::sole())->channel->toBe(Channel::Airbnb)->status->toBe(BookingStatus::Confirmed)
         ->and($listing->fresh()->last_polled_at->equalTo(now()))->toBeTrue();
 });`,
-        after: ['`tests/Fixtures/airbnb/reservation-accepted.json` is one recorded reservation object in the shape scene 14’s mapper reads.'],
+      },
+      {
+        text: ['The recorded reservation, in the shape scene 14’s mapper reads:'],
+        path: 'tests/Fixtures/airbnb/reservation-accepted.json',
+        lang: 'json',
+        code: String.raw`{
+  "confirmation_code": "HMXK4Q9T2A", "listing_id": "41793625", "status": "accepted",
+  "start_date": "2027-08-10", "end_date": "2027-08-14",
+  "guest": { "first_name": "Laila", "last_name": "Hassan", "email": "laila-x7k2@guest.airbnb.com" },
+  "number_of_guests": 3,
+  "total_paid": { "amount": 96000, "currency": "EUR" },
+  "updated_at": "2027-05-31T18:20:00Z"
+}`,
       },
     ],
   },

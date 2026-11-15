@@ -1,9 +1,9 @@
-// After the story · Four patterns a Laravel PMS doesn't need, each built for a job where it does fit.
+// After the story · Five patterns a Laravel PMS doesn't need, each built for a job where it does fit.
 
 export default {
-  description: 'Composite, Data Mapper, Interpreter and Visitor had no honest place in Nordic Stays. Each is built here, from scratch, for a real job where it fits: a permission-aware menu, a plain domain object saved by a mapper, a small rule language for hosts, and new operations on that language’s tree. With tests, and where you will meet each one.',
+  description: 'Composite, Data Mapper, Interpreter, Visitor and Flyweight had no honest place in Nordic Stays. Each is built here, from scratch, for a real job where it fits: a permission-aware menu, a plain domain object saved by a mapper, a small rule language for hosts, new operations on that language’s tree, and one shared object for thousands of rows. With tests, and where you will meet each one.',
   intro: [
-    'The story used a pattern only where a real team would write it. These four never came up, because a vacation-rental PMS on Laravel doesn’t need them. You will still meet them: in Symfony and Doctrine codebases, in the tools that check your code, in rule engines, in interviews.',
+    'The story used a pattern only where a real team would write it. These five never came up, because a vacation-rental PMS on Laravel doesn’t need them. You will still meet them: in Symfony and Doctrine codebases, in the tools that check your code, in rule engines, in interviews.',
     'Each one below is a small, complete example: the problem, the code, the tests, and the places it lives in real software. The code sits in `examples/`, outside the Nordic Stays app, so nothing in the story depends on it.',
   ],
   parts: [
@@ -1046,6 +1046,143 @@ it('finds the fact that would make a saved rule fail at send time', function () 
         ],
       },
     },
+    {
+      id: 'flyweight',
+      title: 'Flyweight: 400,000 bookings, 60 countries',
+      text: [
+        'An agency moves to a new system with 400,000 past bookings. The importer turns every row into an object and keeps them all in memory while it checks them against each other for duplicates and overlaps. Every booking has a guest country, with a name and an EU flag the tax rules need: 400,000 `Country` objects, of which 60 are different.',
+        'With Flyweight, a factory hands out **one shared object per country code**. A booking holds a reference to it, not a copy. That only works because a `Country` can’t change: if one booking could edit "Denmark", it would change for all of them.',
+      ],
+      sections: [
+        {
+          title: 'The code',
+          blocks: [
+            {
+              title: 'The shared object: small and immutable',
+              path: 'examples/flyweight/Country.php',
+              code: String.raw`<?php
+
+namespace Examples\Flyweight;
+
+/** One country. Shared by every booking of a guest from there, so it must never change. */
+final readonly class Country
+{
+    public function __construct(
+        public string $code,
+        public string $name,
+        public bool $inEu,
+    ) {
+    }
+}`,
+            },
+            {
+              title: 'The factory: the only place that creates one',
+              path: 'examples/flyweight/Countries.php',
+              code: String.raw`<?php
+
+namespace Examples\Flyweight;
+
+use InvalidArgumentException;
+
+final class Countries
+{
+    /** @var array<string, Country> the ones handed out so far, by code */
+    private array $shared = [];
+
+    /** @param array<string, array{name: string, in_eu: bool}> $rows the reference data, by ISO code */
+    public function __construct(private readonly array $rows)
+    {
+    }
+
+    public function get(string $code): Country
+    {
+        return $this->shared[$code] ??= $this->make($code);             // the same object for the same code, every time
+    }
+
+    private function make(string $code): Country
+    {
+        $row = $this->rows[$code] ?? throw new InvalidArgumentException("Unknown country code [{$code}].");
+
+        return new Country($code, $row['name'], $row['in_eu']);
+    }
+}`,
+            },
+            {
+              title: 'The object there are many of',
+              path: 'examples/flyweight/ImportedBooking.php',
+              code: String.raw`<?php
+
+namespace Examples\Flyweight;
+
+/** One row of the import. What differs per booking lives here; what is the same for thousands is shared. */
+final readonly class ImportedBooking
+{
+    public function __construct(
+        public string $reference,
+        public Country $guestCountry,                                   // a reference to the shared object
+        public int $nights,
+    ) {
+    }
+}`,
+              after: [
+                'The importer builds each row with `new ImportedBooking($row[\'ref\'], $countries->get($row[\'country\']), (int) $row[\'nights\'])`. Measured with 400,000 rows and 60 countries: about 100 MB with a new `Country` per row, about 60 MB with shared ones; what is left is the bookings themselves.',
+                'PHP gives you this for free when the values are known in the code: an **enum case** exists once per process, so `Amenity::Sauna` on 20,000 properties (scene 43) is 20,000 references to one object. A factory like this one is for values that come from data.',
+              ],
+            },
+          ],
+        },
+      ],
+      reveal: {
+        names: ['Flyweight'],
+        rules: [['Flyweight', 'When very many objects carry the same unchanging data, keep that data in one shared object and let the many hold a reference to it.']],
+        points: [
+          '**Where you’ll meet it:** PHP enum cases and interned strings, the glyphs of a text editor, map tiles and sprites in games, `Carbon` timezone objects, the currency objects of money libraries.',
+          'It has two parts that are easy to mix up: the **shared** part (the country) and the part that differs **per use** (the booking’s own nights). Only the first goes into the flyweight.',
+        ],
+        whenNot: [
+          'A few thousand objects: the memory saved is noise, and a factory is one more thing to read.',
+          'Data that changes per use, or objects that must be compared by identity as different things.',
+          'When an enum can do it. If the set of values is fixed in the code, the language already shares them.',
+        ],
+      },
+      tests: {
+        summary: 'One object per code, however often it is asked for, and it can’t be changed',
+        blocks: [
+          {
+            path: 'tests/Unit/Examples/FlyweightCountriesTest.php',
+            code: String.raw`<?php
+
+use Examples\Flyweight\Countries;
+use Examples\Flyweight\ImportedBooking;
+
+beforeEach(function () {
+    $this->countries = new Countries([
+        'DK' => ['name' => 'Denmark', 'in_eu' => true],
+        'NO' => ['name' => 'Norway', 'in_eu' => false],
+    ]);
+});
+
+it('hands out the same object for the same code', function () {
+    $first = new ImportedBooking('B-1', $this->countries->get('DK'), 3);
+    $second = new ImportedBooking('B-2', $this->countries->get('DK'), 7);
+
+    expect($second->guestCountry)->toBe($first->guestCountry)             // identical: one object, two references
+        ->and($this->countries->get('NO'))->not->toBe($first->guestCountry);
+});
+
+it('cannot be changed by one of its users', function () {
+    $denmark = $this->countries->get('DK');
+
+    expect(fn () => $denmark->name = 'Danmark')->toThrow('Cannot modify readonly property');   // safe to share
+});
+
+it('refuses a code it has no data for', function () {
+    expect(fn () => $this->countries->get('XX'))->toThrow(InvalidArgumentException::class);
+});`,
+          },
+        ],
+      },
+    },
   ],
-  next: 'That is every pattern in the course: the ones the story needed, written where a real team would write them, and these four, built where they belong.',
+  next: 'That is every pattern in the course: the ones the story needed, written where a real team would write them, and these five, built where they belong.',
 };

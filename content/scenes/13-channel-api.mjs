@@ -4,7 +4,7 @@ export default {
   description: 'The first Airbnb and Booking.com API integration was if/else per channel in every caller, and every push failed with 401 an hour after launch because the OAuth token expired. Fix it in Laravel with one ChannelApi interface, an Adapter per channel, a Manager to pick the driver, and a token refresh guarded by a lock.',
   incident: {
     channel: '#incidents',
-    when: 'Tuesday 11:00',
+    when: 'Tuesday 12:00',
     messages: [
       ['Sara · tech lead', 'The API integration went live at 10:00. Since 11:00, **every** Airbnb call returns **401 Unauthorized**. Nothing has reached Airbnb for an hour, and the logs only say "Airbnb push failed".'],
       ['Karim · developer', 'The access token expires after an hour, and refreshing it is on my list. Also, I need to add the same push to cancellations, and it’s the third copy of the if/else.'],
@@ -40,7 +40,7 @@ export default {
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_03_03_000001_create_channel_tables.php',
+          path: 'database/migrations/2024_09_10_000001_create_channel_tables.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;

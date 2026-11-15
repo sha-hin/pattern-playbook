@@ -8,7 +8,7 @@ export default {
     messages: [
       ['Karim · developer', 'Horizon: **9,400 SyncIcalFeed jobs** waiting on the `default` queue. The oldest was queued **three hours ago**, and guest emails are waiting behind them.'],
       ['Mona · support', 'Two overbookings this morning, both at Hygge Homes cottages: Airbnb sold the nights at 08:12, and our site sold them again at 09:30. Their Airbnb feed hadn’t been read since 07:50.'],
-      ['Sara · tech lead', 'Hygge added 280 feeds last week. We now have 3,100 feeds, each synced every 15 minutes, and the workers can’t keep up.'],
+      ['Sara · tech lead', 'Hygge’s 280 feeds were switched on at 07:45 this morning. We now have 3,100 feeds, each synced every 15 minutes, and the workers can’t keep up.'],
     ],
   },
   sections: [
@@ -30,8 +30,8 @@ export default {
     // … delete what is gone, update last_synced_at …
 });`,
           after: [
-            'On Day 3 a feed had 20 events and this took milliseconds. A Booking.com feed of a busy cottage lists every closed night of the coming year: about **400 events**. Each `updateOrCreate()` is a `SELECT` and, if anything differs, an `UPDATE`; almost always nothing differs, because the calendar didn’t change in 15 minutes. So a sync is ~400 queries to learn that nothing changed, about 1.5 seconds of a worker’s time.',
-            'The arithmetic: 3,100 feeds × 1.5 s ≈ **78 minutes** of work every 15 minutes, for 4 workers that have 60. Every 15 minutes the scheduler queues all 3,100 again, so about 700 jobs more arrive than leave, and many are the same feed queued two or three times.',
+            'On Day 3 a feed had 20 events and this took milliseconds. A Booking.com feed of a busy cottage lists every closed night of the coming year: about **400 events**, and an agency’s cottage that is booked solid has over a thousand. Each `updateOrCreate()` is a `SELECT` and, if anything differs, an `UPDATE`; almost always nothing differs, because the calendar didn’t change in 15 minutes. So a sync downloads the feed and then runs a query or two per event to learn that nothing changed: about 1.2 seconds of a worker’s time for an average feed, 4.5 for one of Hygge’s.',
+            'The arithmetic: until yesterday, 2,820 feeds × 1.2 s ≈ 56 minutes of work every 15 minutes, for 4 workers that have 60. Nobody was watching that margin. Hygge’s 280 feeds add 21 minutes: **78 minutes** of work for 60, an average of 1.5 s a feed. Every 15 minutes the scheduler queues all 3,100 again, so about 700 jobs more arrive than leave, and many are the same feed queued two or three times.',
           ],
         },
       ],
@@ -40,7 +40,7 @@ export default {
       title: 'The fix, part 1: work out every change first, then write them together',
       text: [
         'The feed’s current blocks are loaded **once**. Each event in the new feed is compared in memory: unknown UID → **new**; known UID with other dates or kind → **changed**; identical → nothing. Blocks whose UID isn’t in the feed any more are **removed**. Only then does anything touch the database, in one short transaction: one `upsert()` for new and changed rows, one `delete()` for removed ones.',
-        'A feed that didn’t change, which is nearly all of them, costs one `SELECT` and no writes at all.',
+        'A feed that didn’t change, which is nearly all of them, costs one `SELECT` and no writes to `external_blocks` at all.',
       ],
       blocks: [
         {
@@ -284,7 +284,7 @@ class SyncIcalFeed implements ShouldQueue, ShouldBeUniqueUntilProcessing
     }
 }`,
           after: [
-            'After the deploy: a sync is about 8 ms when nothing changed and rarely more than 40 ms when something did. 3,100 feeds take under two minutes of worker time per 15-minute cycle. The 9,400 queued jobs drain in a few minutes, and since each feed can only be queued once, the queue never holds more than 3,100.',
+            'After the deploy: the database part of a sync is about 8 ms when nothing changed and rarely more than 40 ms when something did. What is left is the download, about 0.3 s, so 3,100 feeds take about 16 minutes of worker time per 15-minute cycle, for workers that have 60. The 9,400 queued jobs drain in a quarter of an hour, and since each feed can only be queued once, the queue never holds more than 3,100.',
             'The two overbookings were recorded by scene 18’s overbooking check, which already told the owners; support moves the later guests the same day.',
           ],
         },
@@ -436,7 +436,7 @@ it('pushes to the channels only when the feed changed something', function () {
         messages: [
           ['Sentry', '`SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction` in `SyncIcalFeed`. **34 events in the last hour.**'],
           ['Jonas · developer', 'Always a property with **two** feeds, Airbnb and Booking.com, and always two jobs for that property running in the same second. The retry usually works a minute later; 3 jobs used up all their tries and failed.'],
-          ['Karim · developer', 'Before today one sync took 1.5 seconds and two of them rarely met. Now the scheduler queues 3,100 jobs at :00, :15, :30 and :45, and both feeds of a cottage start together.'],
+          ['Karim · developer', 'Before today one sync took a second or more and two of them rarely met. Now the scheduler queues 3,100 jobs at :00, :15, :30 and :45, and both feeds of a cottage start together.'],
         ],
       },
       sections: [

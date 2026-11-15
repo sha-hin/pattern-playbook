@@ -231,7 +231,7 @@ class Booking extends Model
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_04_10_000001_create_booking_changes_table.php',
+          path: 'database/migrations/2025_04_11_000001_create_booking_changes_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -263,6 +263,7 @@ return new class extends Migration
 
 namespace App\Models;
 
+use App\Enums\BookingChangeStatus;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -270,13 +271,27 @@ class BookingChange extends Model
 {
     protected function casts(): array
     {
-        return ['snapshot' => 'array'];                                // the BookingSnapshot, as JSON
+        return ['snapshot' => 'array', 'status' => BookingChangeStatus::class];   // the BookingSnapshot, as JSON
     }
 
     public function booking(): BelongsTo
     {
         return $this->belongsTo(Booking::class);
     }
+}`,
+        },
+        {
+          text: ['Its three states, as an enum like every other status in the app:'],
+          path: 'app/Enums/BookingChangeStatus.php',
+          code: String.raw`<?php
+
+namespace App\Enums;
+
+enum BookingChangeStatus: string
+{
+    case Pending = 'pending';       // waiting for the extra payment
+    case Settled = 'settled';       // paid, or nothing was owed
+    case Reverted = 'reverted';     // the payment failed or never came: the booking is back as it was
 }`,
         },
         {
@@ -322,20 +337,24 @@ class Payment extends Model
         },
         {
           title: 'Changing the dates',
-          text: ['Under scene 4’s property lock: check the new nights (ignoring the booking’s own), photograph, apply, then ask for the difference. If the new stay costs the same or less, the change settles at once.'],
+          text: ['Under scene 4’s property lock: check the new nights (ignoring the booking’s own), photograph, apply, then ask for the difference. If the new stay costs the same or less, the change settles at once, and the nights given up are refunded the way scene 10 refunds a cancellation: by the booking’s own policy, counted from the stay the guest booked. Given up a week before arrival on a flexible booking, they come back in full; the day before, on a strict one, not at all.'],
           path: 'app/Bookings/ChangeBookingDates.php',
           code: String.raw`<?php
 
 namespace App\Bookings;
 
+use App\Enums\BookingChangeStatus;
 use App\Enums\PaymentStatus;
+use App\Jobs\RefundDateChange;
 use App\Messaging\RescheduleGuestMessages;
 use App\Models\Booking;
 use App\Models\BookingChange;
 use App\Models\Property;
+use App\Money\Money;
 use App\Payments\PaymentGateway;
 use App\Pricing\LineItem;
 use App\Pricing\PriceQuoter;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 final readonly class ChangeBookingDates
@@ -364,6 +383,7 @@ final readonly class ChangeBookingDates
             $quote = $this->quoter->quote($booking->property, $newStay);
             $difference = $quote->total()->add($booking->total->negate());
 
+            $oldCheckIn = $booking->stay->checkInAt($booking->property);
             $booking->stay = $newStay;                                  // the nights are ours from now on
             $booking->total = $quote->total();
             $booking->save();
@@ -375,7 +395,8 @@ final readonly class ChangeBookingDates
             $this->reschedule->handle($booking);                        // messages follow the new dates
 
             if ($difference->amount <= 0) {
-                $change->forceFill(['status' => 'settled'])->save();    // a shorter stay: refunds go through scene 10's job
+                $change->forceFill(['status' => BookingChangeStatus::Settled])->save();   // nothing to collect
+                $this->refundGivenUpNights($booking, $change, $difference->negate(), $oldCheckIn);
                 return null;
             }
 
@@ -388,7 +409,75 @@ final readonly class ChangeBookingDates
             return $intent['client_secret'];
         });
     }
+
+    /** Nights given up are refunded like a cancellation of those nights: by the booking's own policy (scene 10). */
+    private function refundGivenUpNights(Booking $booking, BookingChange $change, Money $givenUp, CarbonImmutable $oldCheckIn): void
+    {
+        $payment = $booking->payments()
+            ->where('status', PaymentStatus::Succeeded)
+            ->whereNotNull('provider_payment_id')
+            ->latest('id')
+            ->first();
+
+        if ($givenUp->amount === 0 || $payment === null) {
+            return;                                                     // nothing paid by card: support handles it by hand
+        }
+
+        $hours = (int) floor(now()->diffInHours($oldCheckIn, false));    // measured from the stay the guest booked
+        $refund = $booking->refundPolicy()->refundFor($givenUp, $hours);
+
+        if ($refund->amount > 0) {
+            RefundDateChange::dispatch($payment, $change, $refund)->afterCommit();
+        }
+    }
 }`,
+        },
+        {
+          text: ['The refund itself is queued, after the commit, like scene 10’s. Its idempotency key belongs to the change, so a second date change on the same booking is a second refund, and a retry of the same one is not:'],
+          path: 'app/Jobs/RefundDateChange.php',
+          code: String.raw`<?php
+
+namespace App\Jobs;
+
+use App\Models\BookingChange;
+use App\Models\Payment;
+use App\Money\Money;
+use App\Payments\PaymentGateway;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+
+class RefundDateChange implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 5;
+
+    public function __construct(public Payment $payment, public BookingChange $change, public Money $amount)
+    {
+    }
+
+    /** @return list<int> */
+    public function backoff(): array
+    {
+        return [30, 120, 600, 1800];
+    }
+
+    public function handle(PaymentGateway $gateway): void
+    {
+        $refundId = $gateway->refund(
+            $this->payment->provider_payment_id,
+            $this->amount,
+            "booking-change-{$this->change->id}-refund",                 // one refund per change, however often this runs
+        );
+
+        $this->payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
+            'amount_cents' => $this->amount->amount,
+            'currency' => $this->amount->currency->value,
+            'reason' => 'Nights given up in a date change',
+        ]);
+    }
+}`,
+          after: ['It looks like scene 10’s `RefundCancelledBooking` with a different key and reason. Two short jobs that say what they refund read better than one with a "kind" argument.'],
         },
         {
           text: ['The controller only validates and calls it:'],
@@ -429,6 +518,7 @@ use App\Http\Controllers\BookingPaymentController;
 use App\Http\Controllers\CancelBookingController;
 use App\Http\Controllers\ChangeDatesController;
 use App\Http\Controllers\ChannelWebhookController;
+use App\Http\Controllers\CustomOfferController;
 use App\Http\Controllers\MarkBookingPaidController;
 use App\Http\Controllers\QuoteController;
 use App\Http\Controllers\StripeWebhookController;
@@ -443,6 +533,7 @@ Route::get('/v1/properties/{property}/quote', QuoteController::class);
 // Everything a host does: logged in, inside one current account, every id checked by a policy.
 Route::middleware(['auth:sanctum', SetCurrentAccount::class])->prefix('v1')->group(function (): void {
     Route::post('/properties/{property}/bookings', [BookingController::class, 'store'])->can('createBooking', 'property');
+    Route::post('/properties/{property}/offers', CustomOfferController::class)->can('createBooking', 'property');   // a host prices an offer for one guest
 
     Route::get('/bookings', [BookingController::class, 'index']);
     Route::get('/bookings/{booking}', [BookingController::class, 'show'])->can('view', 'booking');
@@ -468,6 +559,7 @@ Route::post('/webhooks/channels/{channel}', ChannelWebhookController::class);   
 
 namespace App\Bookings;
 
+use App\Enums\BookingChangeStatus;
 use App\Messaging\RescheduleGuestMessages;
 use App\Models\Booking;
 use App\Models\BookingChange;
@@ -484,7 +576,7 @@ final readonly class RevertBookingChange
         DB::transaction(function () use ($change): void {
             $change = BookingChange::whereKey($change->id)->lockForUpdate()->firstOrFail();
 
-            if ($change->status !== 'pending') {
+            if ($change->status !== BookingChangeStatus::Pending) {
                 return;                                                 // already settled or reverted: a repeated webhook
             }
 
@@ -492,7 +584,7 @@ final readonly class RevertBookingChange
             $booking->restore(BookingSnapshot::fromArray($change->snapshot));
             $this->reschedule->handle($booking);
 
-            $change->forceFill(['status' => 'reverted'])->save();
+            $change->forceFill(['status' => BookingChangeStatus::Reverted])->save();
         });
     }
 }`,
@@ -526,6 +618,86 @@ final readonly class RescheduleGuestMessages
 }`,
         },
         {
+          title: 'Dates changed on a channel',
+          text: ['A guest can also change the dates on Airbnb. That arrives as a newer version of the reservation (scene 15), with no payment to wait for, so there is nothing to snapshot: the import saves the new stay and moves the pending messages.'],
+          path: 'app/Channels/ImportChannelReservation.php',
+          code: String.raw`<?php
+
+namespace App\Channels;
+
+use App\Enums\BookingStatus;
+use App\Events\BookingCancelled;
+use App\Messaging\RescheduleGuestMessages;
+use App\Messaging\ScheduleGuestMessages;
+use App\Models\Booking;
+use App\Models\ChannelListing;
+use App\Models\Property;
+use Illuminate\Support\Facades\DB;
+
+final class ImportChannelReservation
+{
+    public function __construct(
+        private CalendarSync $calendar,
+        private ScheduleGuestMessages $scheduleMessages,
+        private RescheduleGuestMessages $reschedule,
+    ) {
+    }
+
+    /** @return bool true when the reservation was applied, false when it was older than what we have */
+    public function handle(ChannelReservation $reservation): bool
+    {
+        $listing = ChannelListing::query()
+            ->where('channel', $reservation->channel)
+            ->where('external_listing_id', $reservation->externalListingId)
+            ->firstOrFail();
+
+        return DB::transaction(function () use ($reservation, $listing): bool {
+            Property::whereKey($listing->property_id)->lockForUpdate()->firstOrFail();   // one change per property at a time
+
+            $booking = Booking::query()
+                ->where('channel', $reservation->channel)
+                ->where('external_id', $reservation->externalId)
+                ->lockForUpdate()
+                ->first() ?? new Booking();
+
+            if ($booking->exists && $booking->external_version >= $reservation->version) {
+                return false;                                      // older or the same: already applied something newer
+            }
+
+            $wasCancelled = $booking->status === BookingStatus::Cancelled;
+
+            $booking->forceFill([
+                'property_id' => $listing->property_id,
+                'channel' => $reservation->channel,
+                'external_id' => $reservation->externalId,
+                'external_version' => $reservation->version,
+                'status' => $reservation->status,                  // the channel decides; our own State rules (scene 9) guard our actions
+                'guest_name' => $reservation->guestName,
+                'guest_email' => $reservation->guestEmail,
+                'guests' => $reservation->guests,
+                'stay' => $reservation->stay,
+                'total' => $reservation->total,
+                'confirmed_at' => $booking->confirmed_at ?? now(),
+                'cancelled_at' => $reservation->status === BookingStatus::Cancelled ? ($booking->cancelled_at ?? now()) : null,
+            ])->save();
+
+            $this->calendar->bookingChanged($booking);                  // clashes are found here, and the channels told
+
+            if ($booking->status === BookingStatus::Confirmed) {
+                $this->scheduleMessages->handle($booking);             // the same messages as a booking made on our site
+                $this->reschedule->handle($booking);                   // new dates from the channel: pending messages move with them
+            }
+
+            if ($booking->status === BookingStatus::Cancelled && ! $wasCancelled) {
+                BookingCancelled::dispatch($booking);                    // cancelled on the channel: the same event as ours
+            }
+
+            return true;
+        });
+    }
+}`,
+        },
+        {
           title: 'The webhook job tells the two cases apart',
           text: ['A change’s payment settles the change instead of confirming the booking; a failed one reverts it. A payment that arrives after the change was already reverted is refunded, like scene 9’s late payment.'],
           path: 'app/Jobs/ProcessStripeWebhook.php',
@@ -536,16 +708,19 @@ namespace App\Jobs;
 use App\Bookings\BookingConfirmation;
 use App\Bookings\RevertBookingChange;
 use App\Bookings\States\DatesNoLongerAvailable;
+use App\Enums\BookingChangeStatus;
 use App\Enums\PaymentStatus;
 use App\Models\Payment;
 use App\Models\WebhookEvent;
 use App\Money\Money;
+use App\Notifications\LatePaymentRefunded;
 use App\Payments\Events\PaymentFailed;
 use App\Payments\Events\PaymentSucceeded;
 use App\Payments\Events\StripeEventFactory;
 use App\Payments\PaymentGateway;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Notification;
 use Throwable;
 use UnexpectedValueException;
 
@@ -581,7 +756,7 @@ class ProcessStripeWebhook implements ShouldQueue
                 $payment->status = PaymentStatus::Succeeded;
                 $payment->save();
 
-                if ($payment->change->status === 'reverted') {          // paid after the change was given up: give it back
+                if ($payment->change->status === BookingChangeStatus::Reverted) {          // paid after the change was given up: give it back
                     $refundId = $gateway->refund($event->paymentIntentId, $event->amount, "payment-{$payment->id}-late-refund");
                     $payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
                         'amount_cents' => $event->amount->amount,
@@ -589,7 +764,7 @@ class ProcessStripeWebhook implements ShouldQueue
                         'reason' => 'Paid after the date change was reverted.',
                     ]);
                 } else {
-                    $payment->change->forceFill(['status' => 'settled'])->save();
+                    $payment->change->forceFill(['status' => BookingChangeStatus::Settled])->save();
                 }
             } else {
                 try {
@@ -600,11 +775,16 @@ class ProcessStripeWebhook implements ShouldQueue
 
                     $refundId = $gateway->refund($event->paymentIntentId, $event->amount, "payment-{$payment->id}-late-refund");
 
-                    $payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
+                    $refund = $payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
                         'amount_cents' => $event->amount->amount,
                         'currency' => $event->amount->currency->value,
                         'reason' => 'Paid after the hold expired; the nights were already booked.',
                     ]);
+
+                    if ($refund->wasRecentlyCreated) {                           // told once, however often Stripe retries
+                        Notification::route('mail', $payment->booking->guest_email)
+                            ->notify(new LatePaymentRefunded($payment->booking, $event->amount));
+                    }
                 }
             }
         }
@@ -642,6 +822,7 @@ class ProcessStripeWebhook implements ShouldQueue
 namespace App\Console\Commands;
 
 use App\Bookings\RevertBookingChange;
+use App\Enums\BookingChangeStatus;
 use App\Models\BookingChange;
 use Illuminate\Console\Command;
 
@@ -654,7 +835,7 @@ class RevertUnpaidChanges extends Command
     public function handle(RevertBookingChange $revert): int
     {
         BookingChange::query()
-            ->where('status', 'pending')
+            ->where('status', BookingChangeStatus::Pending)
             ->where('created_at', '<=', now()->subMinutes(30))          // an abandoned payment never sends a webhook
             ->lazyById()
             ->each(fn (BookingChange $change) => $revert->handle($change));
@@ -713,10 +894,16 @@ use App\Bookings\BookingConflict;
 use App\Bookings\ChangeBookingDates;
 use App\Bookings\RevertBookingChange;
 use App\Bookings\Stay;
+use App\Enums\BookingChangeStatus;
+use App\Enums\CancellationPolicy;
+use App\Enums\PaymentStatus;
+use App\Jobs\RefundDateChange;
 use App\Models\Booking;
 use App\Models\BookingChange;
+use App\Models\Payment;
 use App\Models\Property;
 use App\Payments\PaymentGateway;
+use Illuminate\Support\Facades\Queue;
 use Tests\Fakes\FakePaymentGateway;
 
 beforeEach(function () {
@@ -742,8 +929,25 @@ it('restores the booking exactly when the extra payment fails', function () {
     app(RevertBookingChange::class)->handle(BookingChange::sole());           // a repeated webhook
 
     expect($this->booking->fresh()->snapshot())->toEqual($this->before)       // dates, total and every line
-        ->and(BookingChange::sole()->status)->toBe('reverted');
+        ->and(BookingChange::sole()->status)->toBe(BookingChangeStatus::Reverted);
 });
+
+it('refunds the nights given up by the booking’s own policy', function (CancellationPolicy $policy, int $refunded) {
+    Queue::fake();
+    $this->travelTo('2027-06-26 12:00');                                       // two weeks before the stay
+    $this->booking->forceFill(['cancellation_policy' => $policy])->save();
+    Payment::factory()->for($this->booking)->create(['status' => PaymentStatus::Succeeded, 'provider_payment_id' => 'pi_paid', 'amount_cents' => 45_000]);
+
+    app(ChangeBookingDates::class)->handle($this->booking, Stay::fromDates('2027-07-10', '2027-07-12'));   // one night less
+
+    expect(BookingChange::sole()->status)->toBe(BookingChangeStatus::Settled);
+    $refunded === 0
+        ? Queue::assertNotPushed(RefundDateChange::class)
+        : Queue::assertPushed(RefundDateChange::class, fn (RefundDateChange $job): bool => $job->amount->amount === $refunded);
+})->with([
+    'flexible: all of it' => [CancellationPolicy::Flexible, 15_000],
+    'strict: half, 14 days out' => [CancellationPolicy::Strict, 7_500],
+]);
 
 it('changes nothing when the new nights are taken', function () {
     Booking::factory()->for($this->property)->forStay('2027-07-13', 2)->create();

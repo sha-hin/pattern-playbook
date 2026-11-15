@@ -4,7 +4,7 @@ export default {
   description: 'A guest paid two minutes after her hold expired, and the code had no answer: confirm, refund, or crash. Fix it with the State pattern in Laravel: one class per booking status with its allowed transitions, holds that expire on a schedule, and refunds made safe to retry with Stripe idempotency keys.',
   incident: {
     channel: '#support',
-    when: 'Wednesday 14:31',
+    when: 'Wednesday 14:52',
     messages: [
       ['Mona · support', 'A guest paid at 14:29. Her hold had expired at 14:27. Stripe took **€1,105.50**, the booking says **expired**, and the webhook job has failed five times with "Booking 812 is expired and can’t be confirmed".'],
       ['Sara · tech lead', 'Also: who expires holds? Half of them never expire at all; the code only checks when someone opens the booking.'],
@@ -32,7 +32,7 @@ if ($booking->status === BookingStatus::Pending && $booking->expires_at->isPast(
 if (in_array($booking->status, [BookingStatus::Pending, BookingStatus::Confirmed])) { /* ... */ }`,
           after: [
             'Nobody wrote down what an **expired** booking may do when a late payment arrives, so the answer was "throw". The guest’s money is now held with no booking and no refund.',
-            'The real rule, once the team agreed on it: a late payment **re-confirms the booking if its nights are still free**, and is **refunded in full** if someone else has booked them since.',
+            'The real rule, once the team agreed on it: a late payment **re-confirms the booking if its nights are still free**, and is **refunded in full** if someone else has booked them since. Either way the guest is told: the confirmation email from scene 6, or a short one saying the money is on its way back.',
           ],
         },
       ],
@@ -416,7 +416,8 @@ Schedule::command('bookings:expire-holds')->everyMinute()->withoutOverlapping();
       ],
       blocks: [
         {
-          path: 'database/migrations/2026_02_04_000001_create_refunds_table.php',
+          text: ['Refunds have been recorded since May, when cancellations first paid money back (scene 10 looks at that code). If your app doesn’t have the table yet, this is it:'],
+          path: 'database/migrations/2024_05_06_000002_create_refunds_table.php',
           code: String.raw`<?php
 
 use Illuminate\Database\Migrations\Migration;
@@ -520,7 +521,7 @@ final readonly class StripeGateway implements PaymentGateway
 }`,
         },
         {
-          text: ['Starting a payment passes a key built from the booking:'],
+          text: ['Starting a payment passes a key built from the booking. A second click gets the same PaymentIntent back, so the payment row is written with `createOrFirst()`: the unique key on `provider_payment_id` would turn a plain `create()` into a 500.'],
           path: 'app/Payments/StartBookingPayment.php',
           code: String.raw`<?php
 
@@ -544,12 +545,14 @@ final readonly class StartBookingPayment
             "booking-{$booking->id}-payment",                        // a double click on "Pay" gets the same PaymentIntent
         );
 
-        $booking->payments()->create([
-            'amount_cents' => $booking->total->amount,
-            'currency' => $booking->total->currency->value,
-            'status' => PaymentStatus::Pending,
-            'provider_payment_id' => $intent['id'],
-        ]);
+        $booking->payments()->createOrFirst(
+            ['provider_payment_id' => $intent['id']],                // the second click finds the row the first one wrote
+            [
+                'amount_cents' => $booking->total->amount,
+                'currency' => $booking->total->currency->value,
+                'status' => PaymentStatus::Pending,
+            ],
+        );
 
         return $intent['client_secret'];
     }
@@ -591,6 +594,44 @@ class Payment extends Model
 }`,
         },
         {
+          title: 'The guest hears about it',
+          path: 'app/Notifications/LatePaymentRefunded.php',
+          code: String.raw`<?php
+
+namespace App\Notifications;
+
+use App\Models\Booking;
+use App\Money\Money;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+
+class LatePaymentRefunded extends Notification implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Booking $booking, public Money $amount)
+    {
+    }
+
+    /** @return list<string> */
+    public function via(object $notifiable): array
+    {
+        return ['mail'];
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        return (new MailMessage())
+            ->subject("Your payment for {$this->booking->property->name} is being refunded")
+            ->greeting("Hi {$this->booking->guest_name},")
+            ->line('Your payment arrived after the booking had expired, and the nights have been booked by someone else since.')
+            ->line("We have sent {$this->amount->format()} back to your card. It usually arrives within 5 to 10 days.");
+    }
+}`,
+        },
+        {
           title: 'The webhook job handles the late payment',
           text: ['`handle()` now also receives the gateway. `createOrFirst()` on the unique refund id (scene 8) means a retry that gets the same refund back from Stripe doesn’t record it twice either.'],
           path: 'app/Jobs/ProcessStripeWebhook.php',
@@ -604,12 +645,14 @@ use App\Enums\PaymentStatus;
 use App\Models\Payment;
 use App\Models\WebhookEvent;
 use App\Money\Money;
+use App\Notifications\LatePaymentRefunded;
 use App\Payments\Events\PaymentFailed;
 use App\Payments\Events\PaymentSucceeded;
 use App\Payments\Events\StripeEventFactory;
 use App\Payments\PaymentGateway;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Notification;
 use Throwable;
 use UnexpectedValueException;
 
@@ -649,11 +692,16 @@ class ProcessStripeWebhook implements ShouldQueue
 
                 $refundId = $gateway->refund($event->paymentIntentId, $event->amount, "payment-{$payment->id}-late-refund");
 
-                $payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
+                $refund = $payment->refunds()->createOrFirst(['provider_refund_id' => $refundId], [
                     'amount_cents' => $event->amount->amount,
                     'currency' => $event->amount->currency->value,
                     'reason' => 'Paid after the hold expired; the nights were already booked.',
                 ]);
+
+                if ($refund->wasRecentlyCreated) {                           // told once, however often Stripe retries
+                    Notification::route('mail', $payment->booking->guest_email)
+                        ->notify(new LatePaymentRefunded($payment->booking, $event->amount));
+                }
             }
         }
 
@@ -776,6 +824,7 @@ use App\Models\Booking;
 use App\Models\Payment;
 use App\Models\Refund;
 use App\Models\WebhookEvent;
+use App\Notifications\LatePaymentRefunded;
 use App\Payments\PaymentGateway;
 use Illuminate\Support\Facades\Notification;
 use Tests\Fakes\FakePaymentGateway;
@@ -808,6 +857,7 @@ it('refunds a late payment exactly once when the nights are taken, even if the j
     expect($this->booking->fresh()->status)->toBe(BookingStatus::Expired)
         ->and(array_unique(array_column($this->gateway->refunded, 'key')))->toBe(["payment-{$this->payment->id}-late-refund"])
         ->and(Refund::count())->toBe(1);
+    Notification::assertSentOnDemandTimes(LatePaymentRefunded::class, 1);                // one email, not one per retry
 });`,
       },
       {
@@ -845,6 +895,21 @@ final class FakePaymentGateway implements PaymentGateway
     }
 }`,
         after: ['Scene 5’s test asserted `pi_fake_1`; with keys it becomes `\'pi_fake_\' . md5("booking-{$booking->id}-payment")`.'],
+      },
+      {
+        text: ['And the double click, added to scene 5’s test file. With `create()` the second call fails on the unique key:'],
+        path: 'tests/Feature/StartBookingPaymentTest.php (one more test)',
+        fragment: true,
+        code: String.raw`it('gives a double click the same payment, not a second row', function () {
+    $this->app->instance(PaymentGateway::class, new FakePaymentGateway());
+    $booking = Booking::factory()->create(['total_cents' => 45_030, 'currency' => 'EUR']);
+
+    $first = app(StartBookingPayment::class)->handle($booking);
+    $second = app(StartBookingPayment::class)->handle($booking);
+
+    expect($second)->toBe($first)
+        ->and($booking->payments()->count())->toBe(1);
+});`,
       },
     ],
   },
