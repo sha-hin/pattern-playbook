@@ -9,7 +9,7 @@
   let data = { chapters: [], patterns: [] };
   try { data = JSON.parse($('#course-data').textContent); } catch (e) {}
 
-  /* ── Light / dark toggle (shared with sha-hin.github.io: same origin, same key) ── */
+  /* ── Light / dark toggle (shared with sha-hin.dev: same origin, same key) ── */
   const root = document.documentElement;
   const themeBtn = $('.theme-toggle');
   const mq = window.matchMedia ? matchMedia('(prefers-color-scheme: dark)') : null;

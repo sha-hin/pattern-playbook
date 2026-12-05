@@ -48,7 +48,7 @@ code{font-family:var(--mono);font-size:.86em;background:var(--well);border:1px s
 .credit{margin:40px 0 0;font-size:13px;color:var(--muted);text-align:center}
 .credit a{color:var(--fg)}
 
-/* ===== Top bar: brand left, search + theme right (as on sha-hin.github.io) ===== */
+/* ===== Top bar: brand left, search + theme right (as on sha-hin.dev) ===== */
 .topbar{position:sticky;top:env(safe-area-inset-top,0px);z-index:40;display:flex;align-items:center;justify-content:space-between;gap:12px;margin:-24px 0 22px;padding:12px 0;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
 .brand{font-family:var(--display);font-weight:700;font-size:18px;color:var(--fg);text-decoration:none}
 .tools{display:flex;align-items:center;gap:8px;flex-wrap:nowrap}
